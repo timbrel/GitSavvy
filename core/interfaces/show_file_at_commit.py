@@ -887,6 +887,7 @@ class gs_show_file_at_commit_open_blame(GsTextCommand):
         self.view.run_command("gs_blame", {
             "repo_path": settings.get("git_savvy.repo_path"),
             "file_path": settings.get("git_savvy.file_path"),
+            "historical_filepath": settings.get(HISTORICAL_FILEPATH),
             "commit_hash": settings.get("git_savvy.show_file_at_commit_view.commit"),
             "position": list(position) if position else None,
         })

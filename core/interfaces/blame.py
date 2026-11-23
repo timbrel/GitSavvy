@@ -1,19 +1,20 @@
 from __future__ import annotations
+import codecs
 from dataclasses import dataclass
 from functools import lru_cache
 import re
 from collections import defaultdict
 from itertools import chain, groupby, zip_longest
-import codecs
 import unicodedata
 
 import sublime
 from sublime_plugin import EventListener
 
+from . import show_file_at_commit as revision_nav
 from . import util as interface_util
 from ..commands.navigate import GsNavigateBase
 from ..fns import filter_
-from ..git_mixins.history import CommitInfo, LogEntry, is_dynamic_ref
+from ..git_mixins.history import CommitInfo, FileRevision, LogEntry, is_dynamic_ref
 from ..runtime import enqueue_on_ui, enqueue_on_worker, on_worker, run_as_text_command, throttled
 from ..ui_mixins.quick_panel import PanelCommandMixin, show_log_panel
 from ..types import FullHash, FullPath, LineNo, Row, ShortHash, ShortPath
@@ -139,6 +140,7 @@ class GsBlameController(EventListener):
 
 
 BLAME_NAVIGATION_INFO_KEY = "git_savvy.blame_navigation_info"
+BLAME_HISTORICAL_PATH = "git_savvy.blame_view.historical_filepath"
 BLAME_FORMAT_SETTING = "git_savvy.blame_view.format"
 LAST_BLAME_FORMAT_KEY = "last_blame_format"
 LAST_COMPACT_BLAME_FORMAT_KEY = "last_compact_blame_format"
@@ -267,7 +269,8 @@ def compute_identifier_for_view(view: sublime.View) -> tuple | None:
     return (
         settings.get('git_savvy.repo_path'),
         settings.get('git_savvy.file_path'),
-        settings.get('git_savvy.commit_hash')
+        settings.get('git_savvy.commit_hash'),
+        settings.get(BLAME_HISTORICAL_PATH),
     ) if settings.get('git_savvy.blame_view') else None
 
 
@@ -278,7 +281,8 @@ class gs_blame(GsTextCommand):
         file_path: FullPath = None,
         repo_path: str = None,
         commit_hash: ShortHash | FullHash | Literal["HEAD"] | None = None,
-        position: Position = None
+        position: Position = None,
+        historical_filepath: FullPath | None = None
     ):
         if not repo_path:
             repo_path = self.repo_path
@@ -300,26 +304,29 @@ class gs_blame(GsTextCommand):
         av_settings = active_view.settings()
         blame_format = blame_format_for_view(active_view)
 
+        revision = None
+        if commit_hash_:
+            historical_filepath = historical_filepath or self.check_path_at_older_commit(
+                self.revision_at_head(file_path), commit_hash_
+            )
+            revision = FileRevision(commit_hash_, historical_filepath)
+
         if position:
             position = Position(*position) if position else None
             lineno = position.row + 1
             offset = position.offset
 
         elif av_settings.get("git_savvy.blame_view"):
-            lineno = self.find_matching_lineno_in_file_history(
-                av_settings.get("git_savvy.commit_hash"),
-                commit_hash_,
-                current_lineno(active_view),
-                file_path
+            lineno = map_blame_lineno(
+                self, shown_revision(self), revision, current_lineno(active_view), file_path
             )
             offset = None
 
         else:
             row, _ = active_view.rowcol(cursor_pos(active_view))
-            if commit_hash_:
-                target_path = self.filename_at_commit(file_path, commit_hash_)
+            if revision:
                 lineno = self.reverse_find_matching_lineno_between_files(
-                    (commit_hash_, target_path),
+                    revision,
                     (None, file_path),
                     row + 1
                 )
@@ -330,7 +337,8 @@ class gs_blame(GsTextCommand):
         this_id = (
             repo_path,
             file_path,
-            commit_hash_
+            commit_hash_,
+            historical_filepath,
         )
         for view in self.window.views():
             if compute_identifier_for_view(view) == this_id:
@@ -346,6 +354,7 @@ class gs_blame(GsTextCommand):
                     "git_savvy.repo_path": repo_path,
                     "git_savvy.file_path": file_path,
                     "git_savvy.commit_hash": commit_hash_,
+                    BLAME_HISTORICAL_PATH: historical_filepath,
                     "git_savvy.blame_view.ignore_whitespace":
                         av_settings.get("git_savvy.blame_view.ignore_whitespace", False),
                     "git_savvy.blame_view.detect_move_or_copy_within":
@@ -355,6 +364,7 @@ class gs_blame(GsTextCommand):
                 }
             )
 
+            revision_nav.pass_next_commits_info_along(active_view, to=view)
             view.run_command("gs_blame_refresh", {"scroll_to": (lineno, offset)})
             interface_util.handle_vintageous(view)
 
@@ -370,8 +380,8 @@ class gs_blame_open_log(GsTextCommand):
     def run(self, edit: sublime.Edit) -> None:
         assert self.file_path
         view = self.view
-        settings = view.settings()
-        self.initial_commit = settings.get("git_savvy.commit_hash")
+        self.initial_revision = shown_revision(self)
+        self.initial_commit = self.initial_revision.commit_hash if self.initial_revision else None
         self.initial_lineno = current_lineno(view)
         self.initial_y_offset = y_offset(view, cursor_pos(view))
         file_path = self.file_path
@@ -379,15 +389,19 @@ class gs_blame_open_log(GsTextCommand):
 
         if shown_commit:
             try:
-                branch_hint = self.get_branch_hint_for_commit(shown_commit)
+                branch_hint = revision_nav.get_branch_hint_for_view(self, view, shown_commit)
             except ValueError:
                 branch_hint = shown_commit
         else:
             branch_hint = None
 
+        tip = self.resolve(branch_hint or "HEAD", short=True)
+        if self.initial_revision:
+            file_path = self.check_path_at_newer_commit(self.initial_revision, tip)
+        self.log_anchor = FileRevision(tip, file_path)
         entries = self.log_generator(
             file_path=file_path,
-            branch=branch_hint,
+            branch=tip,
             follow=True,
             topo_order=True
         )
@@ -424,8 +438,7 @@ class gs_blame_open_log(GsTextCommand):
             return  # nothing further to do as we already updated `on_highlight`
 
         # Revert
-        settings = self.view.settings()
-        settings.set("git_savvy.commit_hash", self.initial_commit)
+        set_shown_revision(self.view, self.initial_revision)
         self.view.run_command("gs_blame_refresh", {
             "scroll_to": (self.initial_lineno, self.initial_y_offset)
         })
@@ -438,16 +451,12 @@ class gs_blame_open_log(GsTextCommand):
     def _on_highlight(self, commit) -> None:
         assert self.file_path
         view = self.view
-        settings = view.settings()
-        commit = self.to_short_hash(commit) if commit else None
-        previous_commit = settings.get("git_savvy.commit_hash")
-        lineno = self.find_matching_lineno_in_file_history(
-            previous_commit,
-            commit,
-            current_lineno(view),
-            self.file_path
-        )
-        settings.set("git_savvy.commit_hash", commit)
+        target = None
+        if commit:
+            commit = self.to_short_hash(commit)
+            target = FileRevision(commit, self.check_path_at_older_commit(self.log_anchor, commit))
+        lineno = map_blame_lineno(self, shown_revision(self), target, current_lineno(view), self.file_path)
+        set_shown_revision(view, target)
         view.run_command("gs_blame_refresh", {
             "scroll_to": (lineno, y_offset(view, cursor_pos(view)))
         })
@@ -478,7 +487,7 @@ class gs_blame_refresh(GsTextCommand):
         remember_blame_format(blame_format)
 
         rendered_blame = self.render_blame(
-            file_path,
+            revision.filename if (revision := shown_revision(self)) else file_path,
             commit_hash,
             blame_format,
             ignore_whitespace=settings.get("git_savvy.ignore_whitespace", False),
@@ -590,14 +599,10 @@ class gs_blame_refresh(GsTextCommand):
         ignore_whitespace=False,
         detect_options=None
     ):
-        if commit_hash:
-            file_path = self.filename_at_commit(file_path, commit_hash)
-
         blame_porcelain = self.git(
             "blame", "-p", '-w' if ignore_whitespace else None, detect_options,
             commit_hash, "--", file_path
         )
-        blame_porcelain = unicodedata.normalize('NFC', blame_porcelain)
         return self.parse_blame(blame_porcelain.split('\n'))
 
     def _verbose_format_blame(self, commit_hash: ShortHash | None, blamed_lines, commits) -> RenderResult:
@@ -839,10 +844,6 @@ class gs_blame_refresh(GsTextCommand):
         return lines, blame_info_by_row
 
 
-def blame_row_info(line: BlamedLine) -> BlameRowInfo:
-    return BlameRowInfo(line.commit_hash, line.lineno, line.origin_path, line.origin_lineno)
-
-
 def source_column_for_left_pad(left_pad: int, line_number_width: int) -> int:
     return left_pad + len(" | ") + line_number_width + len(" ")
 
@@ -883,94 +884,130 @@ class gs_blame_open_next_commit(GsTextCommand):
         open_blame_neighbor(self, "newer")
 
 
-def open_blame_neighbor(cmd: GsTextCommand, position: str) -> None:
-    settings = cmd.view.settings()
-    commit_hash = settings.get("git_savvy.commit_hash")
-
+def open_blame_neighbor(cmd: GsTextCommand, direction: Literal["older", "newer"]) -> None:
     assert cmd.file_path
-    if position == "older":
-        neighbor_hash = cmd.previous_commit(commit_hash, cmd.file_path, follow=True)
-        if not neighbor_hash:
+    shown = shown_revision(cmd)
+    if direction == "older":
+        if shown:
+            neighbor = revision_nav.get_previous_revision(cmd, cmd.view, shown)
+        else:
+            revision_nav.remember_branch_hint_for(cmd.view, "HEAD")
+            neighbor = cmd.recent_revision(cmd.revision_at_head(cmd.file_path))
+        if not neighbor:
             cmd.window.status_message("Already on the oldest revision.")
             return
-
-    elif position == "newer":
-        if not commit_hash:
+    else:
+        if not shown:
             cmd.window.status_message("Already showing the workdir state.")
             return
-        neighbor_hash = cmd.next_commit(commit_hash, cmd.file_path, follow=True)
+        neighbor, error = revision_nav.get_next_revision(cmd, cmd.view, shown)
+        if error:
+            cmd.window.status_message(error)
+            return
+        if not neighbor and (branch := revision_nav.at_other_branch_tip(cmd, cmd.view)):
+            cmd.window.status_message(f"No newer commit found on {branch}.")
+            return
 
-    if commit_hash == neighbor_hash:
-        return
-
-    lineno = cmd.find_matching_lineno_in_file_history(
-        commit_hash,
-        neighbor_hash,
-        current_lineno(cmd.view),
-        settings.get("git_savvy.file_path")
-    )
-    settings.set("git_savvy.commit_hash", neighbor_hash)
+    lineno = map_blame_lineno(cmd, shown, neighbor, current_lineno(cmd.view), cmd.file_path)
+    set_shown_revision(cmd.view, neighbor)
     cmd.view.run_command("gs_blame_refresh", {"scroll_to": (lineno, None)})
+
+
+def shown_revision(cmd: GsTextCommand) -> FileRevision | None:
+    settings = cmd.view.settings()
+    if commit := settings.get("git_savvy.commit_hash"):
+        assert cmd.file_path
+        path = settings.get(BLAME_HISTORICAL_PATH) or cmd.check_path_at_older_commit(
+            cmd.revision_at_head(cmd.file_path), commit
+        )
+        return FileRevision(commit, path)
+    return None
+
+
+def set_shown_revision(view: sublime.View, revision: FileRevision | None) -> None:
+    settings = view.settings()
+    settings.set("git_savvy.commit_hash", revision.commit_hash if revision else None)
+    settings.set(BLAME_HISTORICAL_PATH, revision.filename if revision else None)
+
+
+def map_blame_lineno(
+    cmd: GsTextCommand, base: FileRevision | None, target: FileRevision | None, lineno: int, worktree_path: FullPath
+) -> int:
+    if base == target:
+        return lineno
+    if base:
+        return cmd.find_matching_lineno_between_files(base, target or (None, worktree_path), lineno)
+    assert target
+    return cmd.reverse_find_matching_lineno_between_files(target, (None, worktree_path), lineno)
+
+
+def blame_row_info(line: BlamedLine) -> BlameRowInfo:
+    return BlameRowInfo(line.commit_hash, line.lineno, line.origin_path, line.origin_lineno)
+
+
+def cursor_origin(cmd: GsTextCommand) -> tuple[FileRevision, int] | None:
+    row, _ = cmd.view.rowcol(cursor_pos(cmd.view))
+    info = navigation_info_for_view(cmd.view).by_row.get(row)
+    if not info or not info.commit_hash:
+        return None
+    if info.origin_path and info.origin_lineno:
+        return FileRevision(info.commit_hash, cmd.to_full_path(info.origin_path)), info.origin_lineno
+
+    # Views persisted before origin coordinates were stored.
+    assert cmd.file_path
+    shown = shown_revision(cmd)
+    path = cmd.check_path_at_older_commit(shown or cmd.revision_at_head(cmd.file_path), info.commit_hash)
+    origin = FileRevision(info.commit_hash, path)
+    return origin, map_blame_lineno(cmd, shown, origin, info.lineno, cmd.file_path)
+
+
+def worktree_path_for_origin(cmd: GsTextCommand, shown: FileRevision | None, origin: FileRevision) -> FullPath:
+    assert cmd.file_path
+    base = shown or cmd.revision_at_head(cmd.file_path)
+    if base.filename == origin.filename or cmd.check_path_at_older_commit(base, origin.commit_hash) == origin.filename:
+        return cmd.file_path
+    # With copy detection, the blamed line can belong to another file.
+    return cmd.guess_worktree_path(origin)
 
 
 class gs_blame_focus_commit(GsTextCommand):
     def run(self, edit) -> None:
-        view = self.view
-        settings = view.settings()
-        commit_hash = commit_under_cursor(view)
-        if not commit_hash:
-            return
-
-        current_commit = settings.get("git_savvy.commit_hash")
-        if commit_hash == current_commit:
-            return
-
-        assert self.file_path
-        lineno = current_lineno(view)
-        remember_blame_navigation(view, {
-            "commit_hash": current_commit,
-            "lineno": lineno,
-            "y_offset": y_offset(view, cursor_pos(view)),
-        })
-        lineno = self.find_matching_lineno_in_file_history(
-            current_commit,
-            commit_hash,
-            lineno,
-            self.file_path
-        )
-        settings.set("git_savvy.commit_hash", commit_hash)
-        view.run_command("gs_blame_refresh", {"scroll_to": (lineno, None)})
+        focus_cursor_origin(self, before=False)
 
 
 class gs_blame_open_commit_before_cursor_commit(GsTextCommand):
     def run(self, edit) -> None:
-        view = self.view
-        settings = view.settings()
-        commit_hash = commit_under_cursor(view)
-        if not commit_hash:
-            return
+        focus_cursor_origin(self, before=True)
 
-        assert self.file_path
-        previous_commit = self.previous_commit(commit_hash, self.file_path, follow=True)
-        if not previous_commit:
-            self.window.status_message("Already on the oldest revision.")
-            return
 
-        current_commit = settings.get("git_savvy.commit_hash")
-        lineno = current_lineno(view)
-        remember_blame_navigation(view, {
-            "commit_hash": current_commit,
-            "lineno": lineno,
-            "y_offset": y_offset(view, cursor_pos(view)),
-        })
-        lineno = self.find_matching_lineno_in_file_history(
-            current_commit,
-            previous_commit,
-            lineno,
-            self.file_path
-        )
-        settings.set("git_savvy.commit_hash", previous_commit)
-        view.run_command("gs_blame_refresh", {"scroll_to": (lineno, None)})
+def focus_cursor_origin(cmd: GsTextCommand, *, before: bool) -> None:
+    cursor = cursor_origin(cmd)
+    if not cursor:
+        return
+    origin, lineno = cursor
+    target = origin
+    if before:
+        previous = cmd.previous_revision(origin)
+        if not previous:
+            cmd.window.status_message("Already on the oldest revision.")
+            return
+        target = previous
+        lineno = cmd.find_matching_lineno_between_files(origin, previous, lineno)
+
+    shown = shown_revision(cmd)
+    if shown == target:
+        return
+    view = cmd.view
+    remember_blame_navigation(view, {
+        "commit_hash": shown.commit_hash if shown else None,
+        "historical_filepath": shown.filename if shown else None,
+        "file_path": cmd.file_path,
+        "lineno": current_lineno(view),
+        "y_offset": y_offset(view, cursor_pos(view)),
+    })
+    view.settings().set("git_savvy.file_path", worktree_path_for_origin(cmd, shown, origin))
+    set_shown_revision(view, target)
+    view.run_command("gs_blame_refresh", {"scroll_to": (lineno, None)})
 
 
 class gs_blame_return_to_newer_commit(GsTextCommand):
@@ -981,6 +1018,9 @@ class gs_blame_return_to_newer_commit(GsTextCommand):
             return
 
         settings = self.view.settings()
+        if file_path := previous.get("file_path"):
+            settings.set("git_savvy.file_path", file_path)
+        settings.set(BLAME_HISTORICAL_PATH, previous.get("historical_filepath"))
         settings.set("git_savvy.commit_hash", previous.get("commit_hash"))
         self.view.run_command("gs_blame_refresh", {
             "scroll_to": (previous.get("lineno"), previous.get("y_offset"))
@@ -992,12 +1032,14 @@ class gs_blame_open_file_at_current_commit(GsTextCommand):
         assert self.file_path
         settings = self.view.settings()
 
-        commit_hash = settings.get("git_savvy.commit_hash", "HEAD")
-        lineno = current_lineno(self.view)
+        shown = shown_revision(self)
+        revision = shown or self.revision_at_head(self.file_path)
+        lineno = map_blame_lineno(self, shown, revision, current_lineno(self.view), self.file_path)
 
         self.window.run_command("gs_show_file_at_commit", {
-            "commit_hash": commit_hash,
+            "commit_hash": revision.commit_hash,
             "filepath": self.file_path,
+            "historical_filepath": revision.filename,
             "position": Position(lineno - 1, 0, None),
             "lang": settings.get('git_savvy.original_syntax', None)
         })
@@ -1008,18 +1050,15 @@ class gs_blame_open_file_at_cursor_commit(GsTextCommand):
         assert self.file_path
         settings = self.view.settings()
 
-        current_commit = settings.get("git_savvy.commit_hash")
-        next_commit = commit_under_cursor(self.view) or 'HEAD'
-        lineno = self.find_matching_lineno_in_file_history(
-            current_commit,
-            next_commit,
-            current_lineno(self.view),
-            self.file_path
-        )
-
+        cursor = cursor_origin(self)
+        if not cursor:
+            self.view.run_command("gs_blame_open_file_at_current_commit")
+            return
+        origin, lineno = cursor
         self.window.run_command("gs_show_file_at_commit", {
-            "commit_hash": next_commit,
-            "filepath": self.file_path,
+            "commit_hash": origin.commit_hash,
+            "filepath": worktree_path_for_origin(self, shown_revision(self), origin),
+            "historical_filepath": origin.filename,
             "position": Position(lineno - 1, 0, None),
             "lang": settings.get('git_savvy.original_syntax', None)
         })
@@ -1028,16 +1067,7 @@ class gs_blame_open_file_at_cursor_commit(GsTextCommand):
 class gs_blame_open_file_on_working_dir(GsTextCommand):
     def run(self, edit) -> None:
         assert self.file_path
-        settings = self.view.settings()
-        commit_hash = settings.get("git_savvy.commit_hash")
-        lineno = current_lineno(self.view)
-        if commit_hash:
-            lineno = self.find_matching_lineno_in_file_history(
-                commit_hash,
-                None,
-                lineno,
-                self.file_path
-            )
+        lineno = map_blame_lineno(self, shown_revision(self), None, current_lineno(self.view), self.file_path)
 
         self.window.open_file(
             "{file}:{line}".format(file=self.file_path, line=lineno),
