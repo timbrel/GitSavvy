@@ -58,6 +58,12 @@ class FileHistoryEntry(NamedTuple):
     status: Optional[FileStatus]
 
 
+class FileRevision(NamedTuple):
+    """A file in a commit's tree. The full filename is its name *in that tree*."""
+    commit_hash: CommitHash
+    filename: FullPath
+
+
 T = TypeVar("T", bound=Optional[str])
 FileHistoryKey: TypeAlias = "tuple[str, T]"
 
@@ -506,6 +512,9 @@ class HistoryMixin(mixin_base):
         """Return the requested repository-relative paths present at commit."""
         output = self.git("ls-tree", "-r", "-z", "--name-only", commit, "--", *paths)
         return {path for path in output.split("\0") if path}
+
+    def get_revision_content(self, rev: FileRevision) -> str:
+        return self.get_file_content_at_commit(rev.filename, rev.commit_hash)
 
     @cached(not_if={"commit_hash": is_dynamic_ref})
     def get_file_content_at_commit(self, filename: str, commit_hash: Optional[str]) -> str:
