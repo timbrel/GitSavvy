@@ -547,47 +547,30 @@ def remember_revision_edges(view: sublime.View, edges: dict[FileRevision, FileRe
 def get_next_commit(
     cmd: GitCommand,
     view: sublime.View,
-    commit_hash: ShortHash,
-    file_path: str | None = None
+    commit_hash: ShortHash
 ) -> NextCommit:
     commit_hash = cmd.to_short_hash(commit_hash)
     if next_commit := recall_next_commit_for(view, commit_hash):
         return NextCommit(next_commit)
-
-    try:
-        branch_hint = get_branch_hint_for_view(cmd, view, commit_hash)
-    except ValueError:
-        return NextCommit(None, "Can't find a newer commit; it looks orphaned.")
-
-    try:
-        next_commits = cmd.next_commits(
-            commit_hash,
-            file_path,
-            branch_hint=branch_hint
-        )
-    except GitSavvyError as e:
-        if branch_hint and branch_hint_is_gone(branch_hint, e):
-            return NextCommit(None, correlated_branch_is_gone_msg(branch_hint))
-        raise
-    if next_commits is None:
-        return NextCommit(None, commit_is_not_on_branch_msg(commit_hash, branch_hint))
-    remember_next_commit_for(view, next_commits)
-    return NextCommit(next_commits.get(commit_hash))
+    edges, error = fetch_next_on_branch(
+        cmd, view, commit_hash, lambda branch: cmd.next_commits(commit_hash, branch_hint=branch)
+    )
+    if edges:
+        remember_next_commit_for(view, edges)
+    return NextCommit(edges.get(commit_hash), error)
 
 
 def get_previous_commit(
     cmd: GitCommand,
     view: sublime.View,
-    commit_hash: ShortHash,
-    file_path: str | None = None
+    commit_hash: ShortHash
 ) -> Optional[ShortHash]:
     commit_hash = cmd.to_short_hash(commit_hash)
-    if previous := recall_previous_commit_for(view, commit_hash):
-        return previous
-
-    if previous := cmd.previous_commit(commit_hash, file_path, follow=bool(file_path)):
-        remember_next_commit_for(view, {previous: commit_hash})
-    return previous
+    if older := recall_previous_commit_for(view, commit_hash):
+        return older
+    if older := cmd.previous_commit(commit_hash):
+        remember_next_commit_for(view, {older: commit_hash})
+    return older
 
 
 def revision_for_worktree_path(cmd: GitCommand, commit_hash: CommitHash, file_path: FullPath) -> FileRevision:

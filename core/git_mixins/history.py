@@ -99,6 +99,7 @@ commit_info_cache: CommitInfoCache = Cache(maxsize=8192)
 # Backward links have no branch ambiguity. Forward links belong to the
 # view that selected the tip, not to the file revision.
 file_history: dict[FileRevision, FileHistory] = Cache(maxsize=8192)
+previous_by_commit: dict[ShortHash, ShortHash | None] = Cache(maxsize=8192)
 HISTORY_PAGE_SIZE = 200
 
 
@@ -731,36 +732,15 @@ class HistoryMixin(mixin_base):
             rv += stdout.decode("utf-8", "replace")
         return rv
 
-    def commit_subject_and_date(self, commit_hash: ShortHash, file_path: FullPath | None = None) -> CommitInfo:
-        """
-
-        Note: Providing `file_path` can affect the return value!
-              Only use if you know that (commit_hash, file_path) is a valid pair
-              to warm up the cache.
-              E.g. the semantics of ("HEAD", <file_path>) is: return the CommitInfo
-              of the *most recent* commit that change <file_path>.
-              But ("HEAD", None) returns the CommitInfo of the HEAD commit.
-        """
-
-        def to_commit_info(info: CommitHistoryInfo) -> CommitInfo:
-            return CommitInfo(
-                commit_hash,
-                info.subject,
-                info.date
-            )
-
-        # `commit_hash` may be a ref (like "HEAD" or a branch name).
-        # If so the key lookup will always fail since we cache by commit_hash,
-        # resulting in a fresh fetch.
+    def commit_subject_and_date(self, commit_hash: ShortHash) -> CommitInfo:
         try:
-            return to_commit_info(commit_info_cache[commit_hash])
+            info = commit_info_cache[commit_hash]
         except KeyError:
-            hashes = self._fetch_info_for_commit_file_path_pairs(file_path, commit_hash)
-            if not hashes:
-                raise ValueError(
-                    f"no history for {file_path!r} reachable from {commit_hash!r}"
-                )
-            return to_commit_info(commit_info_cache[hashes[0]])
+            history = self._walk_commits(commit_hash)
+            if not history:
+                raise ValueError(f"no history reachable from {commit_hash!r}")
+            info = commit_info_cache[history[0]]
+        return CommitInfo(commit_hash, info.subject, info.date)
 
     def commit_subject_and_date_from_patch(self, patch: str) -> CommitInfo:
         commit_hash: FullHash | None = None
@@ -780,57 +760,17 @@ class HistoryMixin(mixin_base):
             raise ValueError("Patch does not contain a commit hash")
         return CommitInfo(self.to_short_hash(commit_hash), subject, date)
 
-    def previous_commit(
-        self,
-        current_commit: str,
-        file_path: str | None = None,
-        follow: bool = False
-    ) -> ShortHash | None:
-        if file_path and not follow:
-            return self._previous_commit(current_commit, file_path, follow)
-
-        # `current_commit` may be a ref (like "HEAD" or a branch name).
-        # If so the key lookup will always fail since we cache by commit_hash,
-        # resulting in a fresh fetch.
+    def previous_commit(self, current_commit: str) -> ShortHash | None:
+        """Previous entry in the unfiltered, topologically ordered commit log."""
         try:
-            return file_history_cache[(current_commit, file_path)].previous_commit
+            return previous_by_commit[ShortHash(current_commit)]
         except KeyError:
-            hashes = self._fetch_info_for_commit_file_path_pairs(file_path, current_commit)
-            return (
-                file_history_cache[(hashes[0], file_path)].previous_commit
-                if hashes else
-                None
-            )
+            history = self._walk_commits(current_commit)
+            return previous_by_commit[history[0]] if history else None
 
-    @cached(not_if={"current_commit": is_dynamic_ref})
-    def _previous_commit(self, current_commit, file_path=None, follow=False):
-        # type: (str, Optional[str], bool) -> ShortHash | None
-        return last(
-            self._log_commits_linewise(current_commit, file_path, follow, limit=2),
-            None
-        )
-
-    def recent_commit(
-        self,
-        current_commit: str,
-        file_path: str | None = None,
-        follow: bool = None,
-    ) -> ShortHash | None:
-        if file_path and follow is False:
-            return self._recent_commit(current_commit, file_path, follow)
-
-        return next(
-            iter(self._fetch_info_for_commit_file_path_pairs(file_path, current_commit)),
-            None
-        )
-
-    @cached(not_if={"current_commit": is_dynamic_ref})
-    def _recent_commit(self, current_commit, file_path=None, follow=False):
-        # type: (str, Optional[str], bool) -> ShortHash | None
-        return last(
-            self._log_commits_linewise(current_commit, file_path, follow, limit=1),
-            None
-        )
+    def recent_commit(self, current_commit: str) -> ShortHash:
+        """Without a file filter the most recent commit is the starting ref itself."""
+        return self.resolve(current_commit, short=True)
 
     def revision_at_head(self, filename: FullPath) -> FileRevision:
         return FileRevision(self.resolve("HEAD", short=True), filename)
@@ -867,36 +807,18 @@ class HistoryMixin(mixin_base):
             None
         )
 
-    def next_commit(
-        self,
-        current_commit: str,
-        file_path: str | None = None,
-        follow: bool = False
-    ) -> ShortHash | None:
-        return last(
-            self._log_commits_linewise(f"{current_commit}..", file_path, follow),
-            None
-        )
+    def next_commit(self, current_commit: ShortHash, branch_hint: str | None = None) -> ShortHash | None:
+        links = self.next_commits(current_commit, branch_hint)
+        return links.get(current_commit) if links else None
 
     def next_commits(
-        self,
-        current_commit: ShortHash,
-        file_path: str | None = None,
-        branch_hint: str | None = None,
+        self, current_commit: ShortHash, branch_hint: str | None = None
     ) -> dict[ShortHash, ShortHash] | None:
-        if branch_hint is None:
-            branch_hint = self.get_branch_hint_for_commit(current_commit)
-
-        hashes = self._fetch_info_for_commit_file_path_pairs(
-            file_path, start_commit=branch_hint, stop_at=current_commit
-        )
-        if not hashes or hashes[-1] != current_commit:
+        tip = self.get_branch_hint_for_commit(current_commit) if branch_hint is None else branch_hint
+        history = self._walk_commits(tip or "HEAD", stop_at=current_commit)
+        if not history or history[-1] != current_commit:
             return None
-
-        return {
-            right: left
-            for left, right in pairwise(hashes)
-        }
+        return {older: newer for newer, older in pairwise(history)}
 
     def next_revision(self, rev: FileRevision, branch_hint: str | None = None) -> FileRevision | None:
         links = self.next_revisions(rev, branch_hint)
@@ -1097,6 +1019,14 @@ class HistoryMixin(mixin_base):
 
         return hashes
 
+
+    def _walk_commits(self, start: str, stop_at: str | None = None) -> list[ShortHash]:
+        history = [e.short_hash for e in self._history_entries(start, None, stop_at)]
+        for newer, older in pairwise(history):
+            previous_by_commit[newer] = older
+        if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
+            previous_by_commit[history[-1]] = None
+        return history
 
     def _walk_revisions(self, rev: FileRevision, stop_at: str | None = None) -> list[FileRevision]:
         history = []
