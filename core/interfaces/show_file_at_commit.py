@@ -139,6 +139,7 @@ class Revision(NamedTuple):
     target: FileRevision
     position: Position | None
     text: str | None  # None when this revision is already open
+    previous: FileRevision | None
 
 
 def prepare_revision(
@@ -167,10 +168,13 @@ def prepare_revision(
                 position = Position(line - 1, col, offset)
 
     if (cmd.repo_path, target.filename, target.commit_hash) in open_views:
-        return Revision(filepath, target, position, None)
+        return Revision(filepath, target, position, None, None)
 
     text = cmd.get_revision_content(target)
-    return Revision(filepath, target, position, text)
+    # This walk can be expensive. Keep it inside the cancellable open, not
+    # racing the user's first navigation in a reference-document worker.
+    previous = cmd.previous_revision(target)
+    return Revision(filepath, target, position, text, previous)
 
 
 def await_slow_revision(
@@ -216,7 +220,7 @@ def show_revision(
         cmd.window.status_message("No older revision of this file found.")
         return None
 
-    file_path, target, position, text = revision
+    file_path, target, position, text, previous = revision
     if existing := find_revision_view(cmd, target):
         if buffer is None or cmd.window.active_view() == buffer:
             focus_view(existing)
@@ -227,8 +231,10 @@ def show_revision(
     if text is not None:
         view = buffer or new_revision_buffer(cmd, file_path, target.commit_hash)
         configure_revision_view(cmd, view, file_path, target, syntax)
+        if previous:
+            remember_revision_edges(view, {previous: target})
         display_revision(cmd, view, target, text, position)
-        enqueue_on_worker(update_reference_document, cmd, view, target)
+        enqueue_on_worker(set_reference_to_previous, cmd, view, target, previous)
         return view
 
     return None

@@ -8,7 +8,7 @@ import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core.interfaces import show_file_at_commit as module
-from GitSavvy.core.git_mixins.history import FileRevision
+from GitSavvy.core.git_mixins.history import FileRevision, HistoryMixin
 from GitSavvy.tests.mockito import ANY, unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 
@@ -19,23 +19,25 @@ class TestOpenFileInRepository(GitRepoTestCase):
         view = self.window.active_view()
         self.assertEqual(view.substr(sublime.Region(0, view.size())), "README")
 
-    def test_closing_dinosaur_aborts_running_git(self):
+    def test_closing_dinosaur_aborts_previous_revision_walk(self):
         self.addCleanup(unstub)
         self.addCleanup(setattr, module, "OPEN_BUDGET", module.OPEN_BUDGET)
         module.OPEN_BUDGET = 0
         marker = Path(self._temp_dir, "git-started")
         stopped = Future()
 
-        def slow_load(cmd, *args):
+        ctx = module.GitContext(self.window, self.window.active_view())
+
+        def slow_load(rev):
             try:
-                cmd.git("-c", "alias.slow=!echo ready > git-started; exec sleep 5", "slow")
+                ctx.git("-c", "alias.slow=!echo ready > git-started; exec sleep 5", "slow")
             except Exception as e:
                 stopped.set_exception(e)
                 raise
             else:
                 stopped.set_result(None)
 
-        when(module).prepare_revision(...).thenAnswer(slow_load)
+        when(module.GitContext).previous_revision(...).thenAnswer(slow_load)
         self.window.run_command("gs_show_file_at_commit", {"filepath": os.path.join(self._temp_dir, "README.md")})
         waiting = self.window.active_view()
         self.assertTrue(waiting.settings().get("git_savvy.loading_revision_view"))
@@ -102,7 +104,7 @@ class TestWaitingView(DeferrableTestCase):
         other = self.window.new_file()
         self.addCleanup(other.close)
 
-        self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, "done"))
+        self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, "done", None))
         self.ticks.pop()()
 
         self.assertEqual(self.window.active_view(), other)
@@ -114,7 +116,7 @@ class TestWaitingView(DeferrableTestCase):
     def test_closing_placeholder_discards_late_result(self):
         self.view.close()
         remaining = self.window.views()
-        self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, "done"))
+        self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, "done", None))
         self.ticks.pop()()
         self.assertEqual(self.window.views(), remaining)
         self.assertFalse(self.ticks)
@@ -166,7 +168,7 @@ class TestWaitingView(DeferrableTestCase):
         return existing
 
     def finish_with_existing_revision(self):
-        self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, None))
+        self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, None, None))
         self.ticks.pop()()
 
 
@@ -190,6 +192,7 @@ class TestOpenFileRevision(DeferrableTestCase):
         head = FileRevision("cafef00d", path)
         when(module.GitCommand).check_path_at_older_commit(head, "123abcd").thenAnswer(resolve)
         target = FileRevision("123abcd", "/repo/older.py")
+        when(module.GitCommand).previous_revision(target).thenAnswer(lambda rev: threads.append(current_thread()))
         when(module.GitCommand).get_file_content_at_commit("/repo/older.py", "123abcd").thenReturn("old text")
         when(module).enqueue_on_worker(...)
 
@@ -199,7 +202,8 @@ class TestOpenFileRevision(DeferrableTestCase):
         self.addCleanup(result.close)
         self.assertEqual(result.substr(sublime.Region(0, result.size())), "old text")
         self.assertEqual(module.current_revision(result), target)
-        self.assertEqual(len(threads), 1)
+        self.assertEqual(len(threads), 2)
+        self.assertIs(threads[0], threads[1])
         self.assertIsNot(threads[0], current_thread())
 
 
@@ -226,6 +230,15 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         # current checkout is not only unnecessary, it could pick a reused name.
         self.addCleanup(unstub)
         when(module.GitCommand).check_path_at_older_commit(...).thenRaise(AssertionError("Unexpected lookup"))
+        walks = []
+        walk = HistoryMixin._walk_revisions
+
+        def counted(cmd, rev, *args, **kwargs):
+            walks.append((rev, current_thread()))
+            return walk(cmd, rev, *args, **kwargs)
+
+        self.addCleanup(setattr, HistoryMixin, "_walk_revisions", walk)
+        HistoryMixin._walk_revisions = counted
         self.window.run_command("gs_show_commit", {"commit_hash": commit})
         patch = self.window.active_view()
         line = patch.find("+line in the patch", 0, sublime.LITERAL)
@@ -247,6 +260,10 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         self.assertEqual(module.current_revision(revision), FileRevision(parent, str(path)))
         revision.run_command("gs_show_file_at_commit_open_next_commit")
         self.assertEqual(module.current_revision(revision), old)
+
+        # Opening paid for this page once, on the cancellable thread.
+        self.assertEqual([rev for rev, _ in walks], [old])
+        self.assertIsNot(walks[0][1], current_thread())
 
         revision.run_command("gs_show_file_at_commit_open_next_commit")
         self.assertEqual(
