@@ -1026,8 +1026,7 @@ class HistoryMixin(mixin_base):
         file_path: FullPath,
         line_range: tuple[int, int]
     ) -> list[ShortHash]:
-        file_path_at_commit = self.filename_at_commit(file_path, current_commit)
-        relative_path = self.to_short_path(file_path_at_commit)
+        relative_path = self.to_short_path(file_path)
         start_line, end_line = line_range
         output = self.git(
             "log",

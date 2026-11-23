@@ -1673,7 +1673,7 @@ class gs_diff_open_hunk_at_target_revision(_GsDiffOpenFileAtHunk):
         if commit_hash or target_commit:
             window.run_command("gs_show_file_at_commit", {
                 "commit_hash": commit_hash or self.resolve_commitish(target_commit),  # type: ignore[arg-type]
-                "filepath": full_path,
+                "historical_filepath": full_path,
                 "position": Position(line - 1, col - 1, None),
             })
         else:

@@ -566,7 +566,7 @@ diff --git a/foo.py b/bar.py
 
         verify(window).run_command("gs_show_file_at_commit", {
             "commit_hash": "deadbeef",
-            "filepath": full_path,
+            "historical_filepath": full_path,
             "position": module.Position(16, 3, None),
         })
 
