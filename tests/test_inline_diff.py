@@ -1,7 +1,9 @@
+import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core.parse_diff import SplittedDiff
 import GitSavvy.core.interfaces.inline_diff as module
+from GitSavvy.tests.mockito import ANY, unstub, when, verify
 
 
 class TestInlineDiffParsing(DeferrableTestCase):
@@ -136,3 +138,28 @@ class FakeView:
 
     def region_contents(self, key):
         return [self.content[region.a:region.b] for region in self.regions[key]]
+
+
+class TestInlineDiffRevisions(DeferrableTestCase):
+    def test_historical_diff_reads_the_base_blob_under_its_own_name(self):
+        self.addCleanup(unstub)
+        view = sublime.active_window().new_file()
+        self.addCleanup(view.close)
+        settings = view.settings()
+        settings.set("git_savvy.file_path", "/repo/worktree.txt")
+        module.set_inline_revisions(settings, module.FileRevision("1234567", "/repo/old.txt"),
+                                    module.FileRevision("abcdef1", "/repo/renamed.txt"))
+        cmd = module.gs_inline_diff_refresh(view)
+        when(cmd).to_short_path("/repo/old.txt").thenReturn("old.txt")
+        when(cmd).to_short_path("/repo/renamed.txt").thenReturn("renamed.txt")
+        when(cmd).git("diff", "--no-color", "-U0", ANY, None, "1234567:old.txt", "abcdef1:renamed.txt",
+                      decode=False).thenReturn(b"")
+        when(cmd).get_file_content_at_commit("/repo/old.txt", "1234567").thenReturn("Same\n")
+        when(cmd).to_short_hash("1234567").thenReturn("1234567")
+        when(cmd).to_short_hash("abcdef1").thenReturn("abcdef1")
+        when(cmd).draw(...)
+
+        self.addCleanup(module.diff_view_hunks.pop, view.id(), None)
+        cmd._run(True, None, None)
+
+        verify(cmd).draw(view, ANY, None, "Same\n", [])

@@ -522,8 +522,7 @@ diff --git a/fooz b/barz
         when(window).open_file(...)
         cmd = module.gs_diff_open_hunk_on_working_dir(view)
         when(cmd).resolve_commitish("HEAD").thenReturn("deadbeef")
-        when(cmd).filename_at_head(historical_path, "deadbeef").thenReturn(current_path)
-        when(cmd).filename_at_commit(current_path, "deadbeef").thenReturn(historical_path)
+        when(cmd).guess_worktree_path(module.FileRevision("deadbeef", historical_path)).thenReturn(current_path)
         when(cmd).to_short_path(historical_path).thenReturn("foo.py")
         when(cmd).to_short_path(current_path).thenReturn("bar.py")
         when(cmd).git(
