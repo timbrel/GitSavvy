@@ -129,7 +129,7 @@ class gs_show_commit_info(GsWindowCommand):
                     None
                 ),
                 lambda: file_path,
-                lambda: self.filename_at_commit(file_path, commit_hash)
+                lambda: self.check_path_at_older_commit(self.revision_at_head(file_path), commit_hash)
             )
         ))
 

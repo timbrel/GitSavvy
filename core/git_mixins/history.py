@@ -432,6 +432,61 @@ class HistoryMixin(mixin_base):
             self.update_store({"short_hash_length": short_hash_length})
         return short_hash_length
 
+    def guess_worktree_path(self, rev: FileRevision) -> FullPath:
+        """Best effort for opening/identifying a worktree file, not a blob lookup."""
+        if os.path.exists(rev.filename) or not self.commit_is_ancestor_of_head(rev.commit_hash):
+            return rev.filename
+        return self.check_path_at_newer_commit(rev, self.resolve("HEAD", short=True))
+
+    @cached(not_if={})
+    def check_path_at_older_commit(self, rev: FileRevision, older_commit: CommitHash) -> FullPath:
+        """Follow the name at rev backwards to an ancestor tree."""
+        if rev.commit_hash == older_commit:
+            return rev.filename
+        known: FileRevision | None = rev
+        while known:
+            if same_hash(known.commit_hash, older_commit):
+                return known.filename
+            entry = file_history.get(known)
+            known = entry.previous if entry else None
+
+        output = self.git(
+            "log", "--format=", "--follow", "--name-status", "-z",
+            f"{older_commit}..{rev.commit_hash}", "--", rev.filename
+        )
+        filename = rev.filename
+        for status in parse_name_status_z(output):
+            if status.to_path is not None:
+                filename = self.to_full_path(status.from_path)
+        return filename
+
+    @cached(not_if={})
+    def check_path_at_newer_commit(self, rev: FileRevision, newer_commit: CommitHash) -> FullPath:
+        """Follow renames toward this descendant, irrespective of names on disk."""
+        if rev.commit_hash == newer_commit:
+            return rev.filename
+        commit, filename = rev
+        while not same_hash(commit, newer_commit):
+            # With a single pathspec, a rename away is visible as a deletion.
+            # Inspect the first such commit unfiltered to learn the destination.
+            deletions = self.git(
+                "log", "--ancestry-path", "--topo-order", "--reverse", "--no-renames",
+                "--diff-filter=D", "--format=%H", f"{commit}..{newer_commit}", "--", filename
+            ).splitlines()
+            if not deletions:
+                break
+            commit = FullHash(deletions[0])
+            source = self.to_short_path(filename)
+            output = self.git("show", "--find-renames", "--name-status", "--format=", "-z", commit)
+            target = next((
+                s.to_path for s in parse_name_status_z(output)
+                if s.mode.startswith("R") and s.from_path == source
+            ), None)
+            if not target:
+                break
+            filename = self.to_full_path(target)
+        return filename
+
     def _pin_revision(self, rev: FileRevision) -> FileRevision:
         return FileRevision(self._pin_commit(rev.commit_hash), rev.filename)
 
@@ -540,8 +595,8 @@ class HistoryMixin(mixin_base):
 
     def find_matching_lineno_in_file_history(
         self,
-        base_commit: Optional[str],
-        target_commit: Optional[str],
+        base_commit: CommitHash | None,
+        target_commit: CommitHash | None,
         line: int,
         file_path: FullPath
     ) -> int:
@@ -553,17 +608,20 @@ class HistoryMixin(mixin_base):
         `base_commit` is None.  The result is the corresponding line at
         `target_commit`, or in the working tree if `target_commit` is None.
         """
+        if not (base_commit or target_commit):
+            return line
+        head = self.revision_at_head(file_path)
         target: tuple[Optional[str], str]
         if base_commit:
-            base = (base_commit, self.filename_at_commit(file_path, base_commit))
+            base = FileRevision(base_commit, self.check_path_at_older_commit(head, base_commit))
             if target_commit:
-                target = (target_commit, self.filename_at_commit(file_path, target_commit))
+                target = FileRevision(target_commit, self.check_path_at_older_commit(head, target_commit))
             else:
                 target = (None, file_path)
             return self.find_matching_lineno_between_files(base, target, line)
 
         if target_commit:
-            target = (target_commit, self.filename_at_commit(file_path, target_commit))
+            target = FileRevision(target_commit, self.check_path_at_older_commit(head, target_commit))
             return self.reverse_find_matching_lineno_between_files(
                 target,
                 (None, file_path),

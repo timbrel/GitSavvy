@@ -17,7 +17,7 @@ from ..git_mixins.branches import Branch
 from ..git_mixins.worktrees import WorktreeLocation, WorktreeTarget
 from ..runtime import on_new_thread
 from ..text_helper import line_from_pt
-from ..types import FullHash, FullPath
+from ..types import FullHash, FullPath, ShortHash
 from ..commands.worktrees import remove_worktree
 from ..ui__quick_panel import ActionType, SEPARATOR, show_actions_panel, show_quick_panel
 from . import multi_selector
@@ -751,11 +751,12 @@ class gs_log_graph_action(GsWindowCommand):
         file_path: FullPath | None = None
     ):
         if file_path:
-            base_path = self.filename_at_commit(file_path, base_commit)
+            head = self.revision_at_head(file_path)
+            base_path = self.check_path_at_older_commit(head, self.resolve_commitish(base_commit))
             target_path = (
-                self.filename_at_commit(file_path, target_commit)
+                self.check_path_at_older_commit(head, self.resolve_commitish(target_commit))
                 if target_commit else
-                self.to_short_path(file_path)
+                file_path
             )
             if base_path != target_path:
                 self.window.status_message("Not implemented across rename boundaries.")
@@ -782,9 +783,9 @@ class gs_log_graph_action(GsWindowCommand):
             "file_path": file_path
         })
 
-    def checkout_file_at_commit(self, commit_hash: str, file_path: FullPath):
+    def checkout_file_at_commit(self, commit_hash: ShortHash, file_path: FullPath):
         file_path = (
-            self.filename_at_commit(file_path, commit_hash)
+            self.check_path_at_older_commit(self.revision_at_head(file_path), commit_hash)
             if self.project_settings.get("log_follow_rename") else
             file_path
         )

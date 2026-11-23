@@ -454,6 +454,12 @@ class TestDescribeGraphLine(DeferrableTestCase):
         with self.assertRaises(ValueError):
             test.commit_subject_and_date("c3", "/repo/never-touched.py")
 
+    def test_empty_path_check_does_not_walk_git(self):
+        test = HistoryMixin()
+        rev = FileRevision("abc123", "/repo/file")
+        self.assertEqual(test.check_path_at_older_commit(rev, rev.commit_hash), rev.filename)
+        self.assertEqual(test.check_path_at_newer_commit(rev, rev.commit_hash), rev.filename)
+
     def test_filename_at_head_keeps_existing_workdir_path(self):
         test = HistoryMixin()
         when(test).get_repo_path().thenReturn("/repo")
@@ -518,7 +524,8 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
     def test_find_matching_lineno_in_file_history_from_worktree(self):
         test = HistoryMixin()
-        when(test).filename_at_commit("new.py", "abc123").thenReturn("old.py")
+        when(test).resolve("HEAD", short=True).thenReturn("cafe123")
+        when(test).check_path_at_older_commit(FileRevision("cafe123", "new.py"), "abc123").thenReturn("old.py")
         when(test).reverse_find_matching_lineno_between_files(
             ("abc123", "old.py"),
             (None, "new.py"),
@@ -532,8 +539,9 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
     def test_find_matching_lineno_in_file_history_between_commits(self):
         test = HistoryMixin()
-        when(test).filename_at_commit("new.py", "abc123").thenReturn("old.py")
-        when(test).filename_at_commit("new.py", "def456").thenReturn("new.py")
+        when(test).resolve("HEAD", short=True).thenReturn("cafe123")
+        when(test).check_path_at_older_commit(FileRevision("cafe123", "new.py"), "abc123").thenReturn("old.py")
+        when(test).check_path_at_older_commit(FileRevision("cafe123", "new.py"), "def456").thenReturn("new.py")
         when(test).find_matching_lineno_between_files(
             ("abc123", "old.py"),
             ("def456", "new.py"),
