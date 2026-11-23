@@ -1,16 +1,15 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import email.utils
-from itertools import chain, groupby
+from itertools import groupby
 import os
 import re
-from typing import Generic, Iterator, List, Literal, NamedTuple, Optional, overload, Sequence, TypeVar
-from typing_extensions import TypeAlias
+from typing import Iterator, List, Literal, NamedTuple, Optional, overload, Sequence
 
 from .. import cat_file
 from ..exceptions import AbortedGitCall, GitSavvyError
 from GitSavvy.core.dates import fuzzy
-from GitSavvy.core.fns import last, pairwise, take
+from GitSavvy.core.fns import pairwise
 from GitSavvy.core.git_command import mixin_base
 from GitSavvy.core.parse_diff import Hunk, SplittedDiff
 from GitSavvy.core.caches import Cache, cached
@@ -64,15 +63,6 @@ class FileRevision(NamedTuple):
     filename: FullPath
 
 
-T = TypeVar("T", bound=Optional[str])
-FileHistoryKey: TypeAlias = "tuple[str, T]"
-
-
-class FileHistoryInfo(NamedTuple, Generic[T]):
-    filename_at_commit: T
-    previous_commit: ShortHash | None
-
-
 class FileHistory(NamedTuple):
     recent: FileRevision | None    # last change at or before the snapshot
     previous: FileRevision | None  # last change strictly before it
@@ -83,23 +73,11 @@ class CommitHistoryInfo(NamedTuple):
     date: str
 
 
-class FileHistoryCache(Cache):
-    def __getitem__(self, key: FileHistoryKey[T]) -> FileHistoryInfo[T]:
-        return super().__getitem__(key)
-
-    def __setitem__(self, key: FileHistoryKey[T], value: FileHistoryInfo[T]) -> None:
-        super().__setitem__(key, value)
-
-
-CommitInfoCache: TypeAlias = "dict[str, CommitHistoryInfo]"
-file_history_cache = FileHistoryCache(maxsize=8192)
-commit_info_cache: CommitInfoCache = Cache(maxsize=8192)
-
-
 # Backward links have no branch ambiguity. Forward links belong to the
 # view that selected the tip, not to the file revision.
 file_history: dict[FileRevision, FileHistory] = Cache(maxsize=8192)
 previous_by_commit: dict[ShortHash, ShortHash | None] = Cache(maxsize=8192)
+commit_info_cache: dict[str, CommitHistoryInfo] = Cache(maxsize=8192)
 HISTORY_PAGE_SIZE = 200
 
 
@@ -486,12 +464,6 @@ class HistoryMixin(mixin_base):
                 break
             filename = self.to_full_path(target)
         return filename
-
-    def _pin_revision(self, rev: FileRevision) -> FileRevision:
-        return FileRevision(self._pin_commit(rev.commit_hash), rev.filename)
-
-    def _pin_commit(self, commit: str) -> ShortHash:
-        return self.resolve(commit, short=True, on_error="suppress_panel")
 
     @cached(not_if={"base_commit": is_dynamic_ref, "target_commit": is_dynamic_ref})
     def list_touched_filenames(
@@ -891,134 +863,6 @@ class HistoryMixin(mixin_base):
             for record in output.split("\x1e")
             if record and (line := record.splitlines()[0])
         ]
-
-    def _log_commits_linewise(
-        self,
-        commitish: Optional[str],
-        file_path: Optional[str],
-        follow: bool,
-        limit: Optional[int] = None
-    ) -> Iterator[ShortHash]:
-        if follow and not file_path:
-            raise RuntimeError("follow=True requires file_path")
-
-        return (
-            ShortHash(line.strip())
-            for line in self.git_streaming(
-                "log",
-                "--format=%h",
-                "--topo-order",
-                "--follow" if follow else None,
-                None if limit is None else f"-{limit}",
-                commitish,
-                "--",
-                file_path,
-                show_panel_on_error=False
-            )
-        )
-
-    def _fetch_info_for_commit_file_path_pairs(
-        self,
-        file_path: Optional[str] = None,
-        start_commit: str = "HEAD",
-        stop_at: Optional[str] = None,
-        limit: int = 200,
-        file_cache: FileHistoryCache = file_history_cache,
-        commit_cache: CommitInfoCache = commit_info_cache,
-    ) -> list[ShortHash]:
-        """
-        Populate file-history info for a single logical file history.
-
-        The cache is filled with entries of this shape:
-
-            (short_commit_hash, file_path) -> FileHistoryInfo(
-                filename_at_commit,
-                previous_commit,
-                subject,
-                date
-            )
-
-        If `file_path` is given, it must be the full name of the file at
-        `start_commit`.  For the default `start_commit="HEAD"`, this means the
-        full HEAD filename which is usually the checked-out filename.  The
-        cache key keeps this anchor path for all entries.  In this mode,
-        `filename_at_commit` is the full historical path for that same logical
-        file at `short_commit_hash`, following renames backwards.
-
-        If `file_path` is None, the cache is filled with commit-only entries:
-
-            (short_commit_hash, None) -> FileHistoryInfo(
-                None,
-                previous_commit,
-                subject,
-                date
-            )
-
-        `previous_commit` is the next older commit in the fetched history if
-        known, or None only if the fetched log reaches the initial revision.
-        `date` is the committer date from `%ci`, normalized to the same year-month-day
-        format that `commit_subject_and_date_from_patch` returns.
-
-        If `stop_at` is given, fetch the chain from `start_commit` down to and
-        including `stop_at` (regardless of `limit`).  In this mode the
-        `file_cache` entry for `stop_at` itself is intentionally *not* written
-        — we don't have its parent in this fetch, so its `previous_commit`
-        would be a lie.  `commit_cache` is populated for every fetched commit
-        including `stop_at` (subject/date don't depend on the parent).
-
-        Returns the ordered list of short hashes that were fetched, newest to
-        oldest.  Existing callers can ignore the return value.
-
-        All hashes are short hashes.
-        """
-        RS = "%x1e"  # record separator
-        US = "%x1f"  # unit separaor
-
-        log_output = self.git(
-            "log",
-            "--topo-order",
-            f"--format={RS}%h{US}%ci{US}%s",
-            "-z",
-            None if stop_at else f"-{limit + 1}",
-            start_commit,
-            f"^{stop_at}^@" if stop_at else None,
-            *(
-                "--follow",
-                "--name-status",
-                "--",
-                file_path
-            ) if file_path else ()
-        )
-        records = parse_file_history_log(log_output)
-        pairs = pairwise(chain(records, [None]))
-        if stop_at is None:
-            pairs = take(limit, pairs)
-
-        filename = file_path
-        hashes: list[ShortHash] = []
-        for record, right in pairs:
-            assert record
-            hashes.append(record.short_hash)
-            commit_cache[record.short_hash] = CommitHistoryInfo(
-                record.subject,
-                record.date
-            )
-            if stop_at is not None and right is None:
-                # `record` is `stop_at`; we don't have its parent in this
-                # fetch, so writing `file_cache` would lie about
-                # `previous_commit`.  Leave the file-cache entry off so a
-                # subsequent `previous_commit(stop_at)` re-fetches from there.
-                break
-            file_cache[(record.short_hash, file_path)] = FileHistoryInfo(
-                filename,
-                right.short_hash if right else None
-            )
-
-            if status := record.status:
-                filename = self.to_full_path(status.from_path)
-
-        return hashes
-
 
     def _walk_commits(self, start: str, stop_at: str | None = None) -> list[ShortHash]:
         history = [e.short_hash for e in self._history_entries(start, None, stop_at)]
