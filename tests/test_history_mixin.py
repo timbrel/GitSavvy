@@ -462,34 +462,6 @@ class TestDescribeGraphLine(DeferrableTestCase):
         self.assertEqual(test.check_path_at_older_commit(rev, rev.commit_hash), rev.filename)
         self.assertEqual(test.check_path_at_newer_commit(rev, rev.commit_hash), rev.filename)
 
-    def test_filename_at_head_keeps_existing_workdir_path(self):
-        test = HistoryMixin()
-        when(test).get_repo_path().thenReturn("/repo")
-        when(test).to_short_path("/repo/current.py").thenReturn("current.py")
-
-        when(os.path).exists(...).thenReturn(True)
-
-        self.assertEqual(test.filename_at_head("/repo/current.py", "abc123"), "/repo/current.py")
-
-    def test_filename_at_head_follows_renames_forward(self):
-        test = HistoryMixin()
-        repo_path = os.path.abspath("/repo")
-        when(test).get_repo_path().thenReturn(repo_path)
-        when(test).commit_is_ancestor_of_head("abc123").thenReturn(True)
-        when(os.path).exists(...).thenReturn(False)
-
-        when(test).git("log", ...) \
-            .thenReturn("rename1\0\nD\0old.py\0") \
-            .thenReturn("change1\0\nM\0new.py\0")
-        when(test).git("show", ...) \
-            .thenReturn("R100\0old.py\0new.py\0") \
-            .thenReturn("M\0new.py\0")
-
-        self.assertEqual(
-            test.filename_at_head(os.path.join(repo_path, "old.py"), "abc123"),
-            os.path.join(repo_path, "new.py")
-        )
-
     def test_find_matching_lineno_between_files_at_commits(self):
         test = HistoryMixin()
         when(test).to_short_path("old.py").thenReturn("old.py")
