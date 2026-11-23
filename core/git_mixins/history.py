@@ -73,6 +73,11 @@ class FileHistoryInfo(NamedTuple, Generic[T]):
     previous_commit: ShortHash | None
 
 
+class FileHistory(NamedTuple):
+    recent: FileRevision | None    # last change at or before the snapshot
+    previous: FileRevision | None  # last change strictly before it
+
+
 class CommitHistoryInfo(NamedTuple):
     subject: str
     date: str
@@ -89,6 +94,12 @@ class FileHistoryCache(Cache):
 CommitInfoCache: TypeAlias = "dict[str, CommitHistoryInfo]"
 file_history_cache = FileHistoryCache(maxsize=8192)
 commit_info_cache: CommitInfoCache = Cache(maxsize=8192)
+
+
+# Backward links have no branch ambiguity. Forward links belong to the
+# view that selected the tip, not to the file revision.
+file_history: dict[FileRevision, FileHistory] = Cache(maxsize=8192)
+HISTORY_PAGE_SIZE = 200
 
 
 def is_dynamic_ref(ref: Optional[str]) -> bool:
@@ -420,6 +431,12 @@ class HistoryMixin(mixin_base):
         if short_hash_length != cached_length:
             self.update_store({"short_hash_length": short_hash_length})
         return short_hash_length
+
+    def _pin_revision(self, rev: FileRevision) -> FileRevision:
+        return FileRevision(self._pin_commit(rev.commit_hash), rev.filename)
+
+    def _pin_commit(self, commit: str) -> ShortHash:
+        return self.resolve(commit, short=True, on_error="suppress_panel")
 
     def filename_at_commit(self, filename: FullPath, commit_hash: str) -> FullPath:
         if is_dynamic_ref(commit_hash):
@@ -829,6 +846,24 @@ class HistoryMixin(mixin_base):
             None
         )
 
+    def revision_at_head(self, filename: FullPath) -> FileRevision:
+        return FileRevision(self.resolve("HEAD", short=True), filename)
+
+    def recent_revision(self, rev: FileRevision) -> FileRevision | None:
+        """Most recent change to this file *at or before* rev (inclusive)."""
+        return self._file_history_at(rev).recent
+
+    def previous_revision(self, rev: FileRevision) -> FileRevision | None:
+        """Most recent change *before* rev, with the filename at that change."""
+        return self._file_history_at(rev).previous
+
+    def _file_history_at(self, rev: FileRevision) -> FileHistory:
+        try:
+            return file_history[rev]
+        except KeyError:
+            self._walk_revisions(rev)
+            return file_history[rev]
+
     def recent_commit_for_line_range(
         self,
         current_commit: ShortHash,
@@ -1044,6 +1079,50 @@ class HistoryMixin(mixin_base):
                 filename = self.to_full_path(status.from_path)
 
         return hashes
+
+
+    def _walk_revisions(self, rev: FileRevision, stop_at: str | None = None) -> list[FileRevision]:
+        history = []
+        filename = rev.filename
+        for entry in self._history_entries(rev.commit_hash, filename, stop_at):
+            history.append(FileRevision(entry.short_hash, filename))
+            if entry.status and entry.status.to_path is not None:
+                filename = self.to_full_path(entry.status.from_path)
+        for newer, older in pairwise(history):
+            file_history[newer] = FileHistory(newer, older)
+        # The last record is lookahead (or the stop), unless Git ran out.
+        if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
+            root = history[-1]
+            file_history[root] = FileHistory(root, None)
+
+        if stop_at is None:
+            if not history:
+                file_history[rev] = FileHistory(None, None)
+            else:
+                recent = history[0]
+                file_history[rev] = (
+                    file_history[recent] if same_hash(rev.commit_hash, recent.commit_hash)
+                    else FileHistory(recent, recent)
+                )
+        return history
+
+    def _history_entries(
+        self, start: str, filename: FullPath | None, stop_at: str | None
+    ) -> Iterator[FileHistoryEntry]:
+        output = self.git(
+            "log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s", "-z",
+            None if stop_at else f"-{HISTORY_PAGE_SIZE + 1}",
+            start, f"^{stop_at}^@" if stop_at else None,
+            *(("--follow", "--name-status", "--", filename) if filename else ())
+        )
+        for entry in parse_file_history_log(output):
+            commit_info_cache[entry.short_hash] = CommitHistoryInfo(entry.subject, entry.date)
+            yield entry
+
+
+def same_hash(a: str, b: str) -> bool:
+    """Compare Git object IDs that may use different abbreviation lengths."""
+    return a.startswith(b) or b.startswith(a)
 
 
 def parse_file_history_log(output: str) -> Iterator[FileHistoryEntry]:

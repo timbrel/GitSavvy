@@ -90,10 +90,12 @@ def try_set_reference_document_from_previous_revision(command: GitCommand, view:
 
 
 def previous_file_version(command: GitCommand, file_path: str) -> str:
-    previous_commit = command.previous_commit("HEAD", file_path)
-    if previous_commit:
-        return command.get_file_content_at_commit(file_path, previous_commit)
-    return ""
+    # Hunk navigation needs one reference document, not a page of file history.
+    commits = command.git(
+        "log", "-2", "--format=%h", "--topo-order", "--no-follow", "HEAD", "--", file_path,
+        show_panel_on_error=False
+    ).splitlines()
+    return command.get_file_content_at_commit(file_path, commits[1]) if len(commits) == 2 else ""
 
 
 def mark_and_show_line_start(view: sublime.View, region: sublime.Region) -> None:

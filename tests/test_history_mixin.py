@@ -13,6 +13,7 @@ from GitSavvy.core.git_mixins.history import (
     file_history_cache,
     FileHistoryEntry,
     FileHistoryInfo,
+    FileRevision,
     FileStatus,
     HistoryMixin,
     parse_file_history_log,
@@ -118,6 +119,26 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
         with self.assertRaises(RuntimeError):
             test.log(follow=True)
+
+    def test_page_boundary_does_not_turn_into_a_root(self):
+        from GitSavvy.core.git_mixins import history
+        test = HistoryMixin()
+        self.addCleanup(setattr, history, "HISTORY_PAGE_SIZE", history.HISTORY_PAGE_SIZE)
+        history.HISTORY_PAGE_SIZE = 1
+        filename = "/repo/paged"
+        tip = FileRevision("abccc", filename)
+        parent = FileRevision("abccb", filename)
+        root = FileRevision("abcca", filename)
+        when(test).git("log", ...).thenReturn(
+            f"{RS}{tip.commit_hash}{US}date{US}tip{NUL}"
+            f"{RS}{parent.commit_hash}{US}date{US}parent{NUL}"
+        ).thenReturn(
+            f"{RS}{parent.commit_hash}{US}date{US}parent{NUL}"
+            f"{RS}{root.commit_hash}{US}date{US}root{NUL}"
+        )
+        self.assertEqual(test.previous_revision(tip), parent)
+        self.assertEqual(test.previous_revision(parent), root)
+        verify(test, times=2).git("log", ...)
 
     def test_log_commits_linewise_follow_requires_file_path(self):
         test = HistoryMixin()
