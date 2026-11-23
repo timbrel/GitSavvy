@@ -4,6 +4,7 @@ from functools import lru_cache
 import re
 from collections import defaultdict
 from itertools import chain, groupby, zip_longest
+import codecs
 import unicodedata
 
 import sublime
@@ -15,7 +16,7 @@ from ..fns import filter_
 from ..git_mixins.history import CommitInfo, LogEntry, is_dynamic_ref
 from ..runtime import enqueue_on_ui, enqueue_on_worker, on_worker, run_as_text_command, throttled
 from ..ui_mixins.quick_panel import PanelCommandMixin, show_log_panel
-from ..types import FullHash, FullPath, LineNo, Row, ShortHash
+from ..types import FullHash, FullPath, LineNo, Row, ShortHash, ShortPath
 from ..view import create_scratch_view, scroll_to_pt, y_offset, Position
 from GitSavvy.core import app_state
 from GitSavvy.core.dates import fuzzy
@@ -49,7 +50,7 @@ __all__ = (
 )
 
 
-from typing import DefaultDict, Dict, Literal, Iterator, NamedTuple
+from typing import cast, DefaultDict, Dict, Literal, Iterator, NamedTuple
 from typing_extensions import TypeAlias
 
 
@@ -78,6 +79,8 @@ class BlamedLine(NamedTuple):
     contents: str
     commit_hash: BlamedCommit
     lineno: LineNo
+    origin_path: ShortPath | None = None
+    origin_lineno: LineNo | None = None
 
 
 _CommitInfo: TypeAlias = DefaultDict[str, str]
@@ -92,6 +95,8 @@ class BlameRowInfo(NamedTuple):
     # live in the view buffer, so settings only store cursor/navigation data.
     commit_hash: BlamedCommit
     lineno: LineNo
+    origin_path: ShortPath | None = None
+    origin_lineno: LineNo | None = None
 
 
 BlameInfoByRow: TypeAlias = Dict[Row, BlameRowInfo]
@@ -184,13 +189,12 @@ def remember_navigation_info(
 
 def restore_navigation_info(view: sublime.View) -> NavigationInfo:
     stored_navigation_info: dict = view.settings().get(BLAME_NAVIGATION_INFO_KEY, {})
-    stored_row_info: list[tuple[Row, BlamedCommit, LineNo]] = \
-        stored_navigation_info.get("row_info", [])
+    stored_row_info = stored_navigation_info.get("row_info", [])
     return NavigationInfo(
         stored_navigation_info.get("source_start_column", 0),
         {
-            row: BlameRowInfo(commit_hash, lineno)
-            for row, commit_hash, lineno in stored_row_info
+            row: BlameRowInfo(*info)
+            for row, *info in stored_row_info
         }
     )
 
@@ -199,7 +203,7 @@ def serialize_navigation_info(navigation_info: NavigationInfo) -> dict[str, obje
     return {
         "source_start_column": navigation_info.source_start_column,
         "row_info": [
-            (row, blame_info.commit_hash, blame_info.lineno)
+            (row, *blame_info)
             for row, blame_info in navigation_info.by_row.items()
         ]
     }
@@ -649,7 +653,7 @@ class gs_blame_refresh(GsTextCommand):
             )
             content_parts.extend(chunk_lines)
             blame_info_by_row.update(chunk_blame_info_by_row)
-            last_blame_info = BlameRowInfo(chunk[-1].commit_hash, chunk[-1].lineno)
+            last_blame_info = blame_row_info(chunk[-1])
             row += len(chunk_lines)
 
         return RenderResult(
@@ -695,10 +699,7 @@ class gs_blame_refresh(GsTextCommand):
                     left_pad=left_pad,
                     right=right
                 ))
-                blame_info_by_row[row] = BlameRowInfo(
-                    blame_line.commit_hash,
-                    blame_line.lineno
-                )
+                blame_info_by_row[row] = blame_row_info(blame_line)
                 row += 1
 
         return RenderResult(
@@ -720,7 +721,7 @@ class gs_blame_refresh(GsTextCommand):
 
         for line in lines_iter:
             match = re.match(
-                r"(?P<commit>[0-9a-f]{40}|[0-9a-f]{64}) \d+ (?P<lineno>\d+)(?: \d+)?",
+                r"(?P<commit>[0-9a-f]{40}|[0-9a-f]{64}) (?P<origin_lineno>\d+) (?P<lineno>\d+)(?: \d+)?",
                 line
             )
             assert match
@@ -737,13 +738,11 @@ class gs_blame_refresh(GsTextCommand):
             next_line = next(lines_iter)
             while not next_line.startswith("\t"):
                 # Iterate through header keys and values.
-                try:
-                    k, v = next_line.split(" ", 1)
-                except ValueError:
-                    # Sometimes git-blame includes keys without values;
-                    # since we don't care about these, simply discard.
-                    print("Skipping blame line: " + repr(next_line))
-                commits[commit_hash][k] = v
+                k, sep, v = next_line.partition(" ")
+                if sep:
+                    if k == "filename" and v.startswith('"'):
+                        v = self.strict_decode(cast(bytes, codecs.escape_decode(v[1:-1].encode("utf-8"))[0]))
+                    commits[commit_hash][k] = v
                 next_line = next(lines_iter)
 
             # If `next_lines` starts with a tab (and breaks out of the above
@@ -751,9 +750,11 @@ class gs_blame_refresh(GsTextCommand):
             # that will be a new header or the end of the file.
             blamed_lines.append(BlamedLine(
                 # Strip tab character.
-                contents=next_line[1:],
+                contents=unicodedata.normalize("NFC", next_line[1:]),
                 commit_hash=short_hash,
-                lineno=lineno))
+                lineno=lineno,
+                origin_path=ShortPath(commits[commit_hash]["filename"]),
+                origin_lineno=int(match["origin_lineno"])))
 
         return blamed_lines, commits
 
@@ -813,16 +814,13 @@ class gs_blame_refresh(GsTextCommand):
     ) -> tuple[list[str], BlameInfoByRow]:
         lines: list[str] = []
         blame_info_by_row: BlameInfoByRow = {}
-        current_blame_info = BlameRowInfo(chunk[0].commit_hash, chunk[0].lineno)
+        current_blame_info = blame_row_info(chunk[0])
         for row, (left, blame_line) in enumerate(
             zip_longest(commit_info, chunk),
             start=row_offset
         ):
             if blame_line is not None:
-                current_blame_info = BlameRowInfo(
-                    blame_line.commit_hash,
-                    blame_line.lineno
-                )
+                current_blame_info = blame_row_info(blame_line)
                 right = "{lineno: >{width}} {contents}".format(
                     lineno=blame_line.lineno,
                     width=line_number_width,
@@ -839,6 +837,10 @@ class gs_blame_refresh(GsTextCommand):
             ))
 
         return lines, blame_info_by_row
+
+
+def blame_row_info(line: BlamedLine) -> BlameRowInfo:
+    return BlameRowInfo(line.commit_hash, line.lineno, line.origin_path, line.origin_lineno)
 
 
 def source_column_for_left_pad(left_pad: int, line_number_width: int) -> int:
