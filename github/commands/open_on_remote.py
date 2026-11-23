@@ -73,9 +73,14 @@ class GsGithubFileUrlMixin(GsTextCommand, git_mixins.GithubRemotesMixin):
                 return
             # The view already loaded this file. Reuse its historical name,
             # including renames, rather than checking the HEAD path again.
+            shown_path = settings.get("git_savvy.file_path")
+            historical_path = settings.get("git_savvy.show_file_at_commit_view.historical_filepath")
             paths = [
-                self.to_short_path(self.filename_at_commit(self.to_full_path(path), commit))
-                for path in paths
+                self.to_short_path(
+                    historical_path if full_path == shown_path and historical_path else
+                    self.check_path_at_older_commit(self.revision_at_head(full_path), commit)
+                )
+                for full_path in map(self.to_full_path, paths)
             ]
         else:
             target = self.published_revision(remote)
