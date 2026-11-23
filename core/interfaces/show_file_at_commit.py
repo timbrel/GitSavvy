@@ -16,14 +16,14 @@ from ..runtime import (
     enqueue_on_ui, enqueue_on_worker, on_worker,
     run_as_text_command, text_command, throttled
 )
-from ..types import FullHash, FullPath, ShortHash
+from ..types import CommitHash, FullHash, FullPath, ShortHash
 from ..ui_mixins.quick_panel import show_log_panel
 from ..utils import flash, focus_view
 from ..view import (
     apply_position, capture_cur_position, create_scratch_view, guess_syntax_for_file,
     replace_view_content, Position)
 from GitSavvy.core.git_command import GitCommand, GitContext, GitSavvyError
-from GitSavvy.core.git_mixins.history import CommitInfo
+from GitSavvy.core.git_mixins.history import CommitInfo, FileRevision
 
 from ..commands.log import LogMixin
 
@@ -45,7 +45,7 @@ __all__ = (
 )
 
 
-from typing import Dict, Iterator, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, NamedTuple, Optional, Set, Tuple, TypeVar
 
 
 WAIT_LINK = "git_savvy.revision_command_log"
@@ -57,6 +57,11 @@ views_with_reference_document: Set[sublime.View] = set()
 class NextCommit(NamedTuple):
     commit_hash: Optional[ShortHash]
     error_message: Optional[str] = None
+
+
+class NextRevision(NamedTuple):
+    revision: FileRevision | None
+    error_message: str | None = None
 
 
 # Reapply the reference document as Sublime forgets these on reload.
@@ -531,6 +536,37 @@ def keep_info_popup_state(view: sublime.View) -> Iterator[None]:
             view.run_command("gs_show_file_at_commit_open_info_popup")
 
 
+def get_previous_revision(cmd: GitCommand, view: sublime.View, rev: FileRevision) -> FileRevision | None:
+    for older, newer in revision_edges(view).items():
+        if newer == rev:
+            return older
+    previous = cmd.previous_revision(rev)
+    if previous:
+        remember_revision_edges(view, {previous: rev})
+    return previous
+
+
+def get_next_revision(cmd: GitCommand, view: sublime.View, rev: FileRevision) -> NextRevision:
+    if following := revision_edges(view).get(rev):
+        return NextRevision(following)
+    edges, error = fetch_next_on_branch(cmd, view, rev.commit_hash, lambda branch: cmd.next_revisions(rev, branch))
+    if edges:
+        remember_revision_edges(view, edges)
+    return NextRevision(edges.get(rev), error)
+
+
+def revision_edges(view: sublime.View) -> dict[FileRevision, FileRevision]:
+    # Sublime settings only store JSON values, not tuple keys.
+    edges: list = view.settings().get("git_savvy.next_revisions", [])
+    return {FileRevision(*older): FileRevision(*newer) for older, newer in edges}
+
+
+def remember_revision_edges(view: sublime.View, edges: dict[FileRevision, FileRevision]) -> None:
+    store = revision_edges(view)
+    store.update(edges)
+    view.settings().set("git_savvy.next_revisions", [[list(a), list(b)] for a, b in store.items()])
+
+
 def get_next_commit(
     cmd: GitCommand,
     view: sublime.View,
@@ -575,6 +611,33 @@ def get_previous_commit(
     if previous := cmd.previous_commit(commit_hash, file_path, follow=bool(file_path)):
         remember_next_commit_for(view, {previous: commit_hash})
     return previous
+
+
+def revision_for_worktree_path(cmd: GitCommand, commit_hash: CommitHash, file_path: FullPath) -> FileRevision:
+    filename = cmd.check_path_at_older_commit(cmd.revision_at_head(file_path), commit_hash)
+    return FileRevision(commit_hash, filename)
+
+
+T = TypeVar("T")
+
+
+def fetch_next_on_branch(
+    cmd: GitCommand, view: sublime.View, commit_hash: str, fetch: Callable[[str], dict[T, T] | None]
+) -> tuple[dict[T, T], str | None]:
+    try:
+        branch_hint = get_branch_hint_for_view(cmd, view, commit_hash)
+    except ValueError:
+        return {}, "Can't find a newer commit; it looks orphaned."
+
+    try:
+        edges = fetch(branch_hint)
+    except GitSavvyError as e:
+        if branch_hint and branch_hint_is_gone(branch_hint, e):
+            return {}, correlated_branch_is_gone_msg(branch_hint)
+        raise
+    if edges is None:
+        return {}, commit_is_not_on_branch_msg(commit_hash, branch_hint)
+    return edges, None
 
 
 def get_branch_hint_for_view(cmd: GitCommand, view: sublime.View, commit_hash: str) -> str:
@@ -651,6 +714,14 @@ def recall_branch_hint_for(view: sublime.View) -> Optional[str]:
     return view.settings().get("git_savvy.history.branch_hint")
 
 
+def at_other_branch_tip(cmd: GitCommand, view: sublime.View) -> str | None:
+    """If next would leave the selected history, name the tip where we stopped."""
+    hint = recall_branch_hint_for(view)
+    if hint and hint != "HEAD" and cmd.resolve(hint) != cmd.resolve("HEAD"):
+        return friendly_branch_hint(hint)
+    return None
+
+
 def friendly_branch_hint(branch_hint: str) -> str:
     if not branch_hint:
         return "HEAD"
@@ -668,7 +739,10 @@ def drop_prefix(s: str, prefixes: str | tuple[str, ...]) -> str:
 
 
 def branch_hint_is_gone(branch_hint: str, error: GitSavvyError) -> bool:
-    return f"ambiguous argument '{branch_hint}" in error.stderr
+    return (
+        f"ambiguous argument '{branch_hint}" in error.stderr
+        or ("Needed a single revision" in error.stderr and branch_hint in (error.cmd or ()))
+    )
 
 
 def correlated_branch_is_gone_msg(branch_hint: str) -> str:
@@ -685,9 +759,9 @@ def pass_next_commits_info_along(view: Optional[sublime.View], to: sublime.View)
     from_settings, to_settings = view.settings(), to.settings()
     if from_settings.get("git_savvy.file_path") != to_settings.get("git_savvy.file_path"):
         return
-    store: Dict[str, str] = from_settings.get("git_savvy.next_commits", {})
-    if store:
-        to_settings.set("git_savvy.next_commits", store)
+    for key in ("git_savvy.next_commits", "git_savvy.next_revisions"):
+        if store := from_settings.get(key):
+            to_settings.set(key, store)
     branch_hint = from_settings.get("git_savvy.history.branch_hint")
     if branch_hint is not None:
         to_settings.set("git_savvy.history.branch_hint", branch_hint)

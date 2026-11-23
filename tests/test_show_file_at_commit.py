@@ -8,6 +8,7 @@ from unittesting import DeferrableTestCase
 
 from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.core.interfaces import show_file_at_commit as module
+from GitSavvy.core.git_mixins.history import FileRevision
 from GitSavvy.core.view import Position
 
 
@@ -180,6 +181,20 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
 
         self.assertEqual(self.events, [])
         self.assertEqual(self.queued, [])
+
+    def test_missing_branch_hint_reports_disappeared_branch(self) -> None:
+        self.target = FileRevision("abc123", "/repo/historical.py")
+        branch = "refs/heads/removed"
+        module.remember_branch_hint_for(self.view, branch)
+        error = module.GitSavvyError(
+            "Could not pin branch tip", cmd=["git", "rev-parse", "--verify", "--short", branch],
+            stderr="fatal: Needed a single revision", show_panel=False
+        )
+        when(self.cmd).next_revisions(self.target, branch).thenRaise(error)
+
+        result = module.get_next_revision(self.cmd, self.view, self.target)
+
+        self.assertEqual(result, module.NextRevision(None, "The correlated branch removed is gone."))
 
     def test_reference_document_loads_previous_historical_path(self) -> None:
         when(module).get_previous_commit(
