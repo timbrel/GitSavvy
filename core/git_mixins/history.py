@@ -263,15 +263,14 @@ class HistoryMixin(mixin_base):
         sha = self.git("rev-list", "--merges", "-1", "{0}~1..{0}".format(commit_hash)).strip()
         return sha != ""
 
-    def commit_is_ancestor_of_head(self, commit_hash):
-        # type: (str) -> bool
+    def commit_is_ancestor_of_head(self, commit_hash: str) -> bool:
+        return self._commit_is_ancestor(commit_hash, "HEAD")
+
+    def _commit_is_ancestor(self, commit_hash: str, tip: str) -> bool:
         try:
-            self.git_throwing_silently(
-                "merge-base",
-                "--is-ancestor",
-                commit_hash,
-                "HEAD",
-            )
+            self.git_throwing_silently("merge-base", "--is-ancestor", commit_hash, tip)
+        except AbortedGitCall:
+            raise
         except GitSavvyError:
             return False
         else:
@@ -970,7 +969,36 @@ class HistoryMixin(mixin_base):
             for left, right in pairwise(hashes)
         }
 
+    def next_revision(self, rev: FileRevision, branch_hint: str | None = None) -> FileRevision | None:
+        links = self.next_revisions(rev, branch_hint)
+        return links.get(rev) if links else None
+
+    def next_revisions(
+        self, rev: FileRevision, branch_hint: str | None = None
+    ) -> dict[FileRevision, FileRevision] | None:
+        """Newer changes on the selected branch, not necessarily on HEAD."""
+        branch = self.get_branch_hint_for_commit(rev.commit_hash) if branch_hint is None else branch_hint
+        tip = self.resolve(branch or "HEAD", short=True, on_error="suppress_panel")
+        if same_hash(rev.commit_hash, tip):
+            return {}
+        tip_path = self.check_path_at_newer_commit(rev, tip)
+        history = self._walk_revisions(FileRevision(tip, tip_path), stop_at=rev.commit_hash)
+        if history and same_hash(history[-1].commit_hash, rev.commit_hash):
+            if history[-1].filename != rev.filename:
+                return None
+            history[-1] = rev  # preserve the caller's hash abbreviation
+        elif self._commit_is_ancestor(rev.commit_hash, tip):
+            # A snapshot need not itself have changed the file. It is a
+            # navigation starting point, not a previous change to cache.
+            history.append(rev)
+        else:
+            return None
+        return {older: newer for newer, older in pairwise(history)}
+
     def get_branch_hint_for_commit(self, commit_hash: str) -> str:
+        """Prefer the checked-out branch if it contains the commit, else the
+        most recently committed local or remote branch that contains it.
+        """
         try:
             return next(iter(
                 self.git_throwing_silently(
@@ -979,9 +1007,12 @@ class HistoryMixin(mixin_base):
                     "--contains",
                     commit_hash,
                     "--sort=-committerdate",
-                    "--sort=-HEAD"
+                    "--sort=-HEAD",
+                    "refs/heads", "refs/remotes"
                 ).strip().splitlines()
             ))
+        except AbortedGitCall:
+            raise
         except (GitSavvyError, StopIteration):
             if self.commit_is_ancestor_of_head(commit_hash):
                 return ""

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import subprocess
 import tempfile
 
 from unittesting import DeferrableTestCase
@@ -610,3 +612,71 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
     def test_parse_name_status_z_ignores_empty_records(self):
         self.assertEqual(list(parse_name_status_z("")), [])
+
+
+class TestRevisionWalk(DeferrableTestCase):
+    def test_branch_renames_and_cache_reuse(self):
+        # HEAD keeps the original name. Rename twice on another branch,
+        # with an unrelated commit at its tip.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        repo = Path(directory.name)
+        calls = []
+
+        def git(*args, **kwargs):
+            calls.append(args)
+            return subprocess.check_output(
+                ["git", "-C", str(repo), *filter(None, args)]
+            ).decode().rstrip("\n")
+
+        cmd = HistoryMixin()
+        self.addCleanup(unstub)
+        when(cmd).git(...).thenAnswer(git)
+        when(cmd).get_repo_path().thenReturn(str(repo))
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Tester")
+        git("config", "user.email", "tester@example.com")
+        (repo / "old").write_text("contents")
+        git("add", ".")
+        git("commit", "-qm", "created")
+        old = FileRevision(git("rev-parse", "--short", "HEAD"), str(repo / "old"))
+        git("checkout", "-qb", "feature")
+        git("mv", "old", "middle")
+        git("commit", "-qm", "first rename")
+        middle = FileRevision(git("rev-parse", "--short", "HEAD"), str(repo / "middle"))
+        git("commit", "--allow-empty", "-qm", "did not touch middle")
+        unchanged = FileRevision(git("rev-parse", "--short", "HEAD"), middle.filename)
+        git("mv", "middle", "new")
+        git("commit", "-qm", "second rename")
+        new = FileRevision(git("rev-parse", "--short", "HEAD"), str(repo / "new"))
+        git("commit", "--allow-empty", "-qm", "unrelated")
+        tip = FileRevision(git("rev-parse", "--short", "HEAD"), new.filename)
+        git("checkout", "-q", "main")
+
+        # Forward navigation targets the feature tip, not the worktree.
+        self.assertEqual(cmd.get_branch_hint_for_commit(old.commit_hash), "refs/heads/main")
+        self.assertEqual(cmd.get_branch_hint_for_commit(middle.commit_hash), "refs/heads/feature")
+        self.assertEqual(cmd.guess_worktree_path(old), old.filename)
+        self.assertEqual(cmd.check_path_at_newer_commit(old, tip.commit_hash), new.filename)
+        self.assertEqual(cmd.check_path_at_older_commit(tip, old.commit_hash), old.filename)
+        self.assertEqual(cmd.next_revisions(old, "feature"), {old: middle, middle: new})
+
+        calls.clear()
+        self.assertEqual(cmd.previous_revision(new), middle)
+        self.assertEqual(cmd.previous_revision(middle), old)
+        self.assertEqual(cmd.commit_subject_and_date(middle.commit_hash).subject, "first rename")
+        self.assertEqual(calls, [])
+
+        # At an untouched snapshot, 'recent' and 'previous' coincide.
+        self.assertEqual(cmd.recent_revision(tip), new)
+        self.assertEqual(cmd.previous_revision(tip), new)
+        self.assertEqual(cmd.recent_revision(new), new)
+        self.assertIsNone(cmd.previous_revision(old))
+        self.assertEqual(cmd.next_revision(unchanged, "feature"), new)
+        self.assertEqual(cmd.next_revisions(tip, "feature"), {})
+
+        # A hex-looking branch is still a moving ref. Never cache its spelling.
+        git("branch", "deadbeef", middle.commit_hash)
+        self.assertEqual(cmd.next_revisions(old, "deadbeef"), {old: middle})
+        git("branch", "-f", "deadbeef", tip.commit_hash)
+        self.assertEqual(cmd.next_revisions(old, "deadbeef"), {old: middle, middle: new})
