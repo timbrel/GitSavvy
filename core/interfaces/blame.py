@@ -519,7 +519,7 @@ class gs_blame_refresh(GsTextCommand):
         file_path: FullPath
     ) -> None:
         if commit_hash:
-            commit_details = self.commit_subject_and_date(commit_hash, file_path)
+            commit_details = self.commit_subject_and_date(commit_hash)
             self.update_title(commit_details, file_path)
             self.update_status_bar(commit_details)
         else:

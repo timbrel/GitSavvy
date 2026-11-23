@@ -325,7 +325,7 @@ def refresh_reference_document(view: sublime.View) -> None:
 def update_commit_details(
     cmd: GitCommand, view: sublime.View, commit_hash: ShortHash, file_path: FullPath
 ) -> None:
-    commit_details = cmd.commit_subject_and_date(commit_hash, file_path)
+    commit_details = cmd.commit_subject_and_date(commit_hash)
     update_title(cmd, view, commit_details, file_path)
     update_status_bar(view, commit_details)
 
