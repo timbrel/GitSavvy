@@ -789,7 +789,7 @@ class gs_show_file_at_commit_open_log(GsTextCommand):
 
         leading = []
         try:
-            tip = self.resolve(branch_hint or "HEAD", short=True, on_error="suppress_panel")
+            tip = self.resolve(branch_hint or "HEAD", on_error="suppress_panel")
             self.log_tip = FileRevision(tip, self.check_path_at_newer_commit(self.initial_revision, tip))
             entries = self.log_generator(
                 file_path=self.log_tip.filename,

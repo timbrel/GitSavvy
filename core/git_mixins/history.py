@@ -820,7 +820,7 @@ class HistoryMixin(mixin_base):
     ) -> dict[FileRevision, FileRevision] | None:
         """Newer changes on the selected branch, not necessarily on HEAD."""
         branch = self.get_branch_hint_for_commit(rev.commit_hash) if branch_hint is None else branch_hint
-        tip = self.resolve(branch or "HEAD", short=True, on_error="suppress_panel")
+        tip = self.resolve(branch or "HEAD", on_error="suppress_panel")
         if same_hash(rev.commit_hash, tip):
             return {}
         tip_path = self.check_path_at_newer_commit(rev, tip)
