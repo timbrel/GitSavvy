@@ -296,10 +296,10 @@ class HistoryMixin(mixin_base):
         if (
             commitish and not short
             and "@{" not in commitish  # cat-file is known to die on out-of-range reflogs
-            and cat_file.is_enabled_for(self)
+            and cat_file.is_enabled_for(self, commitish)
         ):
             try:
-                line, = cat_file.read_object_metadata(self, [commitish], show_panel_on_error=False)
+                line, = cat_file.read_object_metadata(self, [commitish], show_panel_on_error=False, for_resolve=True)
             except AbortedGitCall:
                 raise
             except GitSavvyError:

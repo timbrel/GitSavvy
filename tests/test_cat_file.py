@@ -78,10 +78,8 @@ class TestPersistentCommitRefs(TestCase):
     def test_resolve_uses_live_metadata_for_full_ids(self, hash_format, ref_format) -> None:
         self.create_repo(hash_format, ref_format)
         first = self.commit("first")
-        if ref_format == "files":
-            when(cat_file).context_files(...).thenRaise(AssertionError("Unexpected freshness checks"))
         self.assertEqual(first, self.git.resolve("HEAD"))
-        reader = self.reader() if ref_format == "reftable" else None
+        reader = self.reader()
         second = self.commit("second")
         self.assertEqual(second, self.git.resolve("HEAD"))
         self.run_git("tag", "-a", "annotated", "-m", "tag", first)
@@ -92,13 +90,15 @@ class TestPersistentCommitRefs(TestCase):
                          self.git.resolve("HEAD", short=True))
         self.assertIsNone(self.git.resolve("absent", on_error="ignore"))
         self.assertEqual("f" * len(first), self.git.resolve("f" * len(first)))
-        if reader is not None:
+        if ref_format == "reftable":
             self.assertIsNotNone(reader.proc.poll())
-            reader = self.reader()
-            self.assertEqual(second, self.git.resolve("HEAD"))
-            self.assertIs(reader, self.reader())
         else:
-            self.assertEqual(0, len(cat_file._readers))
+            self.assertIs(reader, self.reader())
+            self.run_git("checkout", "--detach", first)
+            self.assertEqual(first, self.git.resolve("HEAD"))
+        reader = self.reader()
+        self.assertEqual(self.run_git("rev-parse", "HEAD").strip(), self.git.resolve("HEAD"))
+        self.assertIs(reader, self.reader())
 
     def test_files_backend_does_not_reuse_stale_packed_refs(self) -> None:
         self.create_repo(ref_format="files")
@@ -109,6 +109,10 @@ class TestPersistentCommitRefs(TestCase):
         self.run_git("update-ref", "refs/heads/topic", first)
         self.run_git("pack-refs", "--all")
         self.assertEqual(first, self.git.resolve("topic"))
+        self.assertEqual(0, len(cat_file._readers), "files branch names still use rev-parse")
+        self.run_git("checkout", "topic")
+        self.assertEqual(first, self.git.resolve("HEAD"))
+        reader = self.reader()
         packed = self.repo / ".git" / "packed-refs"
         before = packed.stat()
         self.run_git("update-ref", "refs/heads/topic", second)
@@ -116,7 +120,31 @@ class TestPersistentCommitRefs(TestCase):
         os.utime(packed, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertEqual(before.st_size, packed.stat().st_size)
         self.assertEqual(second, self.git.resolve("topic"))
-        self.assertEqual(0, len(cat_file._readers))
+        self.assertEqual(second, self.git.resolve("HEAD"))
+        self.assertIsNotNone(reader.proc.poll())
+
+    def test_files_head_resolution_requires_ordinary_context_and_live_service(self) -> None:
+        self.create_repo(ref_format="files")
+        first = self.commit("first")
+        self.git.resolve_commit_refs(["HEAD"])  # a type query, not full-ID resolution
+        self.git._project_settings["global_pre_flags"] = {"rev-parse": ["-c", "core.abbrev=12"]}
+        self.assertEqual(first, self.git.resolve("HEAD"))
+        del self.git._project_settings["global_pre_flags"]
+        self.git._project_settings["env"] = {"GIT_DIR": self.git.git_dir}
+        self.assertEqual(first, self.git.resolve("HEAD"))
+        del self.git._project_settings["env"]
+        self.assertFalse(cat_file._readers)
+
+        cat_file.shutdown()
+        self.assertFalse(cat_file.is_enabled_for(self.git, "HEAD"))
+        self.assertEqual(first, self.git.resolve("HEAD"))
+        cat_file.start()
+        when(self.git).git(...).thenRaise(AssertionError("Unexpected one-shot process"))
+        self.assertEqual(first, self.git.resolve("HEAD"))
+        reader = self.reader()
+        self.run_git("config", "core.abbrev", "12")
+        self.assertEqual(first, self.git.resolve("HEAD"))
+        self.assertIsNotNone(reader.proc.poll())
 
     @p.expand(PERSISTENT_FORMATS)
     def test_replacement_edits_retire_cached_object_state(self, hash_format, ref_format) -> None:
