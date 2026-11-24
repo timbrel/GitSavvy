@@ -4,7 +4,7 @@ import email.utils
 from itertools import groupby
 import os
 import re
-from typing import Iterator, List, Literal, NamedTuple, Optional, overload, Sequence
+from typing import Callable, Iterator, List, Literal, NamedTuple, Optional, overload, Sequence
 
 from .. import cat_file
 from ..exceptions import AbortedGitCall, GitSavvyError
@@ -56,6 +56,10 @@ class FileHistoryEntry(NamedTuple):
     subject: str
     status: Optional[FileStatus]
 
+    def remember_commit(self) -> ShortHash:
+        commit_info_cache[self.short_hash] = CommitHistoryInfo(self.subject, self.date)
+        return self.short_hash
+
 
 class FileRevision(NamedTuple):
     """A file in a commit's tree. The full filename is its name *in that tree*."""
@@ -79,6 +83,29 @@ file_history: dict[FileRevision, FileHistory] = Cache(maxsize=8192)
 previous_by_commit: dict[ShortHash, ShortHash | None] = Cache(maxsize=8192)
 commit_info_cache: dict[str, CommitHistoryInfo] = Cache(maxsize=8192)
 HISTORY_PAGE_SIZE = 200
+
+
+class FileHistoryPage:
+    """Publish immutable links as records arrive; the last record is still lookahead."""
+
+    def __init__(self, filename: FullPath, to_full_path: Callable[[str], FullPath]) -> None:
+        self.filename = filename
+        self.to_full_path = to_full_path
+        self.revisions: list[FileRevision] = []
+
+    def append(self, entry: FileHistoryEntry, *, cache_previous: bool = True) -> None:
+        revision = FileRevision(entry.remember_commit(), self.filename)
+        if cache_previous and self.revisions:
+            newer = self.revisions[-1]
+            file_history[newer] = FileHistory(newer, revision)
+        self.revisions.append(revision)
+        if entry.status and entry.status.to_path is not None:
+            self.filename = self.to_full_path(entry.status.from_path)
+
+    def mark_root(self) -> None:
+        if self.revisions:
+            root = self.revisions[-1]
+            file_history[root] = FileHistory(root, None)
 
 
 def is_dynamic_ref(ref: Optional[str]) -> bool:
@@ -716,7 +743,7 @@ class HistoryMixin(mixin_base):
             entry = next(self._history_entries(commit_hash, None, None, limit=1), None)
             if entry is None:
                 raise ValueError(f"no history reachable from {commit_hash!r}")
-            info = commit_info_cache[entry.short_hash]
+            info = commit_info_cache[entry.remember_commit()]
         return CommitInfo(commit_hash, info.subject, info.date)
 
     def commit_subject_and_date_from_patch(self, patch: str) -> CommitInfo:
@@ -884,7 +911,9 @@ class HistoryMixin(mixin_base):
         ]
 
     def _walk_commits(self, start: str, stop_at: str | None = None) -> list[ShortHash]:
-        history = [e.short_hash for e in self._history_entries(start, None, stop_at, limit=HISTORY_PAGE_SIZE + 1)]
+        history = [
+            e.remember_commit() for e in self._history_entries(start, None, stop_at, limit=HISTORY_PAGE_SIZE + 1)
+        ]
         for newer, older in pairwise(history):
             previous_by_commit[newer] = older
         if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
@@ -898,19 +927,14 @@ class HistoryMixin(mixin_base):
             limit = HISTORY_PAGE_SIZE + 1
         if limit < 2:
             raise ValueError("a revision walk needs room for its predecessor")
-        history = []
+        page = FileHistoryPage(filename, self.to_full_path)
         for entry in self._history_entries(start, filename, stop_at, limit=limit):
-            history.append(FileRevision(entry.short_hash, filename))
-            if entry.status and entry.status.to_path is not None:
-                filename = self.to_full_path(entry.status.from_path)
-        for newer, older in pairwise(history):
-            file_history[newer] = FileHistory(newer, older)
-        # The last record is lookahead (or the stop), unless Git ran out.
-        if history and stop_at is None and len(history) < limit:
-            root = history[-1]
-            file_history[root] = FileHistory(root, None)
-
-        return history
+            # Excluding stop_at's parents can hide intervening file changes.
+            # Those neighbors belong to this range, not the shared history.
+            page.append(entry, cache_previous=stop_at is None)
+        if stop_at is None and len(page.revisions) < limit:
+            page.mark_root()
+        return page.revisions
 
     def _history_entries(
         self, start: str, filename: FullPath | None, stop_at: str | None, *, limit: int
@@ -921,9 +945,7 @@ class HistoryMixin(mixin_base):
             start, f"^{stop_at}^@" if stop_at else None,
             *(("--follow", "--name-status", "--", filename) if filename else ())
         )
-        for entry in parse_file_history_log(output):
-            commit_info_cache[entry.short_hash] = CommitHistoryInfo(entry.subject, entry.date)
-            yield entry
+        return parse_file_history_log(output)
 
 
 def same_hash(a: str, b: str) -> bool:

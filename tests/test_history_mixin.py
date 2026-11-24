@@ -364,9 +364,7 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
 
 class TestRevisionWalk(DeferrableTestCase):
-    def test_branch_renames_and_cache_reuse(self):
-        # HEAD keeps the original name. Rename twice on another branch,
-        # with an unrelated commit at its tip.
+    def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         repo = Path(directory.name)
@@ -385,6 +383,40 @@ class TestRevisionWalk(DeferrableTestCase):
         git("init", "-q", "-b", "main")
         git("config", "user.name", "Tester")
         git("config", "user.email", "tester@example.com")
+        self.repo, self.git, self.cmd, self.calls = repo, git, cmd, calls
+
+    def test_forward_range_does_not_change_the_previous_revision_at_a_merge(self):
+        git, cmd = self.git, self.cmd
+        path = self.repo / "file"
+        path.write_text("one\ntwo\nthree\n")
+        git("add", "file")
+        git("commit", "-qm", "base")
+        git("branch", "side")
+        path.write_text("ONE\ntwo\nthree\n")
+        git("commit", "-qam", "left")
+        left = git("rev-parse", "--short", "HEAD")
+        git("checkout", "-q", "side")
+        path.write_text("one\ntwo\nTHREE\n")
+        git("commit", "-qam", "right")
+        right = git("rev-parse", "--short", "HEAD")
+        git("commit", "--allow-empty", "-qm", "snapshot")
+        stop = git("rev-parse", "--short", "HEAD")
+        git("checkout", "-q", "main")
+        git("merge", "-qm", "merge sides", "side")
+        path.write_text("ONE\nTWO\nTHREE\n")
+        git("commit", "-qam", "tip")
+        tip = FileRevision(git("rev-parse", "--short", "HEAD"), str(path))
+
+        # The excluded parent of the snapshot is the right-hand edit. Git
+        # therefore returns tip, left in this range, but tip, right from HEAD.
+        self.assertEqual(cmd._walk_revisions(tip.commit_hash, tip.filename, stop_at=stop),
+                         [tip, FileRevision(left, str(path))])
+        self.assertEqual(cmd.previous_revision(tip), FileRevision(right, str(path)))
+
+    def test_branch_renames_and_cache_reuse(self):
+        # HEAD keeps the original name. Rename twice on another branch,
+        # with an unrelated commit at its tip.
+        repo, git, cmd, calls = self.repo, self.git, self.cmd, self.calls
         (repo / "old").write_text("contents")
         git("add", ".")
         git("commit", "-qm", "created")
@@ -411,10 +443,11 @@ class TestRevisionWalk(DeferrableTestCase):
         self.assertEqual(cmd.next_revisions(old, "feature"), {old: middle, middle: new})
 
         calls.clear()
-        self.assertEqual(cmd.previous_revision(new), middle)
-        self.assertEqual(cmd.previous_revision(middle), old)
         self.assertEqual(cmd.commit_subject_and_date(middle.commit_hash).subject, "first rename")
         self.assertEqual(calls, [])
+        self.assertEqual(cmd.previous_revision(new), middle)
+        self.assertEqual(cmd.previous_revision(middle), old)
+        self.assertEqual(len(calls), 1)  # One unrestricted page warmed both edges.
 
         # HEAD moves without us pinning it for a cache key. A two-record
         # walk establishes a backward link, but not that its lookahead is a root.
