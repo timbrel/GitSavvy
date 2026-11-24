@@ -30,24 +30,69 @@ class TestBlameNavigation(DeferrableTestCase):
         self.addCleanup(blame._navigation_info_by_view_id.pop, self.view.id(), None)
         when(self.view).run_command("gs_blame_refresh", ...)
 
+    def test_open_historical_blame_looks_up_only_the_missing_path(self):
+        cmd = blame.gs_blame(self.view)
+        cmd.window = self.view.window()
+        self.view.settings().set("git_savvy.blame_view", True)
+        when(cmd).to_short_hash(self.shown.commit_hash).thenReturn(self.shown.commit_hash)
+        when(cmd).check_path_from_head(self.worktree_path, self.shown.commit_hash).thenReturn(self.shown.filename)
+        when(cmd).git(...).thenRaise(AssertionError("unexpected Git lookup"))
+        when(blame).focus_view(self.view)
+        when(blame).run_as_text_command(blame.scroll_to_lineno, self.view, 5, None)
+
+        cmd.run(None, commit_hash=self.shown.commit_hash, position=(4, 0, None))
+        cmd.run(None, commit_hash=self.shown.commit_hash, position=(4, 0, None),
+                historical_filepath=self.shown.filename)
+
+        verify(cmd, times=1).check_path_from_head(self.worktree_path, self.shown.commit_hash)
+        verify(blame, times=2).focus_view(self.view)
+
+    def test_open_historical_blame_maps_a_source_row_but_not_a_graph_row(self):
+        self.view.settings().set("git_savvy.blame_view", True)
+        source = self.view.window().new_file()
+        self.addCleanup(source.close)
+        source.set_scratch(True)
+        source.run_command("insert", {"characters": "first\nsecond\nthird"})
+        source.sel().clear()
+        source.sel().add(sublime.Region(source.size()))
+        cmd = blame.gs_blame(source)
+        cmd.window = self.view.window()
+        when(cmd).to_short_hash(self.shown.commit_hash).thenReturn(self.shown.commit_hash)
+        when(cmd).git(...).thenRaise(AssertionError("unexpected Git lookup"))
+        when(blame).focus_view(self.view)
+        when(blame).run_as_text_command(blame.scroll_to_lineno, self.view, ...)
+        args = dict(repo_path=os.path.dirname(self.worktree_path), file_path=self.worktree_path,
+                    historical_filepath=self.shown.filename, commit_hash=self.shown.commit_hash)
+
+        cmd.run(None, **args)  # unnamed scratch view, e.g. the graph
+        verify(blame).run_as_text_command(blame.scroll_to_lineno, self.view, 1, None)
+
+        when(source).file_name().thenReturn(self.worktree_path)
+        when(cmd).reverse_find_matching_lineno_between_files(self.shown, (None, self.worktree_path), 3).thenReturn(7)
+        cmd.run(None, **args)
+        verify(blame).run_as_text_command(blame.scroll_to_lineno, self.view, 7, None)
+
     def test_previous_shown_revision_uses_the_displayed_blob(self):
         cmd = blame.gs_blame_open_previous_commit(self.view)
-        when(cmd).previous_revision(self.shown).thenReturn(self.origin)
-        when(cmd).find_matching_lineno_between_files(self.shown, self.origin, 8).thenReturn(5)
+        when(cmd).previous_revision(self.shown, limit=4).thenReturn(self.origin)
+        patch = ("diff", "--no-color", "-U0", "abcdef2:old.py", "abcdef3:shown.py")
+        when(cmd).git(*patch).thenReturn("@@ -4,0 +5,3 @@\n+a\n+b\n+c\n")
 
         cmd.run(None)
 
         self.assertEqual(blame.shown_revision(cmd), self.origin)
         verify(self.view).run_command("gs_blame_refresh", {"scroll_to": (5, None)})
-        when(cmd).find_matching_lineno_between_files(self.origin, self.shown, 8).thenReturn(8)
-        # Retrace the rename without choosing a new branch at the fork.
+        # Retrace the rename without choosing a new branch or diffing again.
+        when(blame).current_lineno(self.view).thenReturn(5)
         blame.open_blame_neighbor(cmd, "newer")
         self.assertEqual(blame.shown_revision(cmd), self.shown)
+        verify(self.view).run_command("gs_blame_refresh", {"scroll_to": (8, None)})
+        verify(cmd, times=1).git(*patch)
 
     def test_before_cursor_revision_uses_the_blamed_line_origin(self):
         cmd = blame.gs_blame_open_commit_before_cursor_commit(self.view)
-        when(cmd).previous_revision(self.origin).thenReturn(self.previous)
-        when(cmd).find_matching_lineno_between_files(self.origin, self.previous, 3).thenReturn(2)
+        when(cmd).previous_revision(self.origin, limit=2).thenReturn(self.previous)
+        when(cmd).reverse_find_matching_lineno_between_files(self.previous, self.origin, 3).thenReturn(2)
         when(cmd).check_path_at_older_commit(self.shown, self.origin.commit_hash).thenReturn(self.origin.filename)
 
         cmd.run(None)
@@ -57,6 +102,44 @@ class TestBlameNavigation(DeferrableTestCase):
         verify(self.view).run_command("gs_blame_refresh", {"scroll_to": (2, None)})
         blame.gs_blame_return_to_newer_commit(self.view).run(None)
         self.assertEqual(blame.shown_revision(cmd), self.shown)
+
+    def test_previous_from_worktree_blame_starts_at_head_without_resolving_it(self):
+        cmd = blame.gs_blame_open_previous_commit(self.view)
+        blame.set_shown_revision(self.view, None)
+        when(cmd).recent_revision_at_head(self.worktree_path, limit=4).thenReturn(self.shown)
+        when(cmd).reverse_find_matching_lineno_between_files(self.shown, (None, self.worktree_path), 8).thenReturn(5)
+        when(cmd).git(...).thenRaise(AssertionError("unexpected Git lookup"))
+
+        cmd.run(None)
+
+        self.assertEqual(blame.shown_revision(cmd), self.shown)
+        verify(self.view).run_command("gs_blame_refresh", {"scroll_to": (5, None)})
+
+    def test_focus_worktree_line_in_same_file_uses_only_porcelain_coordinates(self):
+        cmd = blame.gs_blame_focus_commit(self.view)
+        blame.set_shown_revision(self.view, None)
+        blame.remember_navigation_info(self.view, blame.NavigationInfo(0, {
+            0: blame.BlameRowInfo(self.origin.commit_hash, 8, "new.py", 3)
+        }))
+        when(cmd).git(...).thenRaise(AssertionError("unexpected Git lookup"))
+
+        cmd.run(None)
+
+        self.assertEqual(blame.shown_revision(cmd), FileRevision(self.origin.commit_hash, self.worktree_path))
+        verify(self.view).run_command("gs_blame_refresh", {"scroll_to": (3, None)})
+
+    def test_focus_worktree_line_copied_from_another_file(self):
+        cmd = blame.gs_blame_focus_commit(self.view)
+        blame.set_shown_revision(self.view, None)
+        when(cmd).check_path_from_head(self.worktree_path, self.origin.commit_hash).thenReturn(self.shown.filename)
+        when(cmd).guess_worktree_path(self.origin).thenReturn(self.origin.filename)
+        when(cmd).git(...).thenRaise(AssertionError("unexpected Git lookup"))
+
+        cmd.run(None)
+
+        self.assertEqual(blame.shown_revision(cmd), self.origin)
+        self.assertEqual(cmd.file_path, self.origin.filename)
+        verify(self.view).run_command("gs_blame_refresh", {"scroll_to": (3, None)})
 
     def test_off_branch_tip_does_not_jump_to_worktree(self):
         cmd = blame.gs_blame_open_next_commit(self.view)
