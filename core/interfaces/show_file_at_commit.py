@@ -412,7 +412,7 @@ class gs_show_file_at_commit_open_previous_commit(GsTextCommand):
             flash(view, "No older commit found.")
             return
 
-        position = map_position(self, current, previous, capture_cur_position(view))
+        position = map_position(self, previous, current, capture_cur_position(view), reverse=True)
         with keep_info_popup_state(view):
             refresh_view(view, previous, position)
 
@@ -855,13 +855,15 @@ class gs_show_file_at_commit_open_log(GsTextCommand):
 
 
 def map_position(
-    cmd: GitCommand, base: FileRevision, target: FileRevision, position: Position | None
+    cmd: GitCommand, base: FileRevision, target: FileRevision, position: Position | None, *, reverse: bool = False
 ) -> Position | None:
     if position is None:
         return None
 
+    # p and n share the older-to-newer patch, even across a rename.
+    map_line = cmd.reverse_find_matching_lineno_between_files if reverse else cmd.find_matching_lineno_between_files
     row, col, offset = position
-    line = cmd.find_matching_lineno_between_files(base, target, row + 1)
+    line = map_line(base, target, row + 1)
     return Position(line - 1, col, offset)
 
 

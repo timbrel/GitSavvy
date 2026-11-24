@@ -254,6 +254,17 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         self.assertEqual(revision.settings().get("git_savvy.file_path"), os.path.join(self._temp_dir, "new.txt"))
         old = module.current_revision(revision)
         self.assertTrue(commit.startswith(old.commit_hash))
+
+        diffs = []
+        run_git = module.GitCommand.git
+
+        def count_diffs(cmd, verb, *args, **kwargs):
+            if verb == "diff":
+                diffs.append(args)
+            return run_git(cmd, verb, *args, **kwargs)
+
+        module.GitCommand.git = count_diffs
+        self.addCleanup(delattr, module.GitCommand, "git")
         revision.run_command("gs_show_file_at_commit_open_previous_commit")
         self.assertEqual(module.current_revision(revision), FileRevision(parent, str(path)))
         revision.run_command("gs_show_file_at_commit_open_next_commit")
@@ -271,3 +282,7 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         self.assertEqual(module.current_revision(revision), old)
         self.assertEqual(revision.settings().get("git_savvy.file_path"), os.path.join(self._temp_dir, "new.txt"))
         verify(module.GitCommand, times=0).check_path_from_head(...)
+        self.assertEqual(diffs, [
+            ("--no-color", "-U0", f"{parent}:old.txt", f"{old.commit_hash}:old.txt"),
+            ("--no-color", "-U0", f"{old.commit_hash}:old.txt", f"{renamed}:new.txt"),
+        ])
