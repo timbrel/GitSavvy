@@ -166,7 +166,8 @@ class gs_log_graph_action(GsWindowCommand):
                     "Diff {}{}..{}".format(
                         "file " if file_path else "", base_commit, target_commit
                     ),
-                    partial(self.diff_commit, base_commit, target_commit, file_path)
+                    partial(self.diff_file, file_path, infos[1]["commit"], infos[0]["commit"]) if file_path else
+                    partial(self.diff_commit, base_commit, target_commit)
                 ),
                 (
                     "Diff {}{}...{}".format(
@@ -569,7 +570,7 @@ class gs_log_graph_action(GsWindowCommand):
             actions += [
                 (
                     "Diff file against workdir",
-                    partial(self.diff_commit, commit_hash, file_path=file_path)
+                    partial(self.diff_file, file_path, commit_hash)
                 ),
             ]
         elif "HEAD" in info:
@@ -588,20 +589,23 @@ class gs_log_graph_action(GsWindowCommand):
                 ),
             ]
 
-        if next_decoration := next_decorated_commit_down(view, branches):
+        if decorated := next_decorated_commit_down(view, branches):
+            next_decoration, next_hash = decorated
             good_diff_name = "HEAD" if "HEAD" in info else display_name(info)
             file_prefix = "file " if file_path else ""
             actions += [
                 (
                     "Diff {}{}..{}".format(file_prefix, next_decoration, good_diff_name),
-                    partial(self.diff_commit, next_decoration, target_commit=commit_hash, file_path=file_path)
+                    partial(self.diff_file, file_path, next_hash, commit_hash) if file_path else
+                    partial(self.diff_commit, next_decoration, target_commit=commit_hash)
                 )
             ]
             if "HEAD" in info:
                 actions += [
                     (
                         "Diff {}{} against workdir".format(file_prefix, next_decoration),
-                        partial(self.diff_commit, next_decoration, file_path=file_path)
+                        partial(self.diff_file, file_path, next_hash) if file_path else
+                        partial(self.diff_commit, next_decoration)
                     )
                 ]
 
@@ -744,23 +748,15 @@ class gs_log_graph_action(GsWindowCommand):
     def diff(self):
         self.window.run_command("gs_diff", {"in_cached_mode": False})
 
-    def diff_commit(
-        self,
-        base_commit: str,
-        target_commit: str | None = None,
-        file_path: FullPath | None = None
-    ):
-        if file_path:
-            base_path = self.check_path_from_head(file_path, self.resolve_commitish(base_commit))
-            target_path = (
-                self.check_path_from_head(file_path, self.resolve_commitish(target_commit))
-                if target_commit else
-                file_path
-            )
-            if base_path != target_path:
-                self.window.status_message("Not implemented across rename boundaries.")
-                return
-            file_path = base_path
+    def diff_file(self, file_path: FullPath, base: ShortHash, target: ShortHash | None = None) -> None:
+        base_path = self.check_path_from_head(file_path, base)
+        target_path = self.check_path_from_head(file_path, target) if target else file_path
+        if base_path != target_path:
+            self.window.status_message("Not implemented across rename boundaries.")
+            return
+        self.diff_commit(base, target, file_path=base_path)
+
+    def diff_commit(self, base_commit: str, target_commit: str | None = None, *, file_path: FullPath | None = None):
 
         self.window.run_command("gs_diff", {
             "in_cached_mode": False,
@@ -929,7 +925,7 @@ def display_name(info: LineInfo) -> str:
         return info["commit"]
 
 
-def next_decorated_commit_down(view: sublime.View, branches: Dict[str, Branch]) -> str | None:
+def next_decorated_commit_down(view: sublime.View, branches: Dict[str, Branch]) -> tuple[str, ShortHash] | None:
     try:
         line = line_from_pt(view, view.sel()[0].b)
     except IndexError:
@@ -944,12 +940,12 @@ def next_diff_target_down(
     dot: Char,
     branches: Dict[str, Branch],
     limit: int = FOLLOW_DECORATION_LIMIT
-) -> str | None:
+) -> tuple[str, ShortHash] | None:
     for dot in take(limit, follow_dots(dot, forward=True)):
         line = line_from_pt(view, dot.pt)
         if info := describe_graph_line(line.text, branches):
             if target := diff_target_from_line_info(info):
-                return target
+                return target, info["commit"]
     return None
 
 
