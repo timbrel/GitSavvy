@@ -302,6 +302,14 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
         self.assertEqual(test.reverse_adjust_line_according_to_diff(diff, 3), 2)
 
+    def test_reverse_mapping_uses_the_same_insertion_boundary_as_the_reversed_patch(self):
+        test = HistoryMixin()
+        patch = "@@ -0,0 +1,2 @@\n+one\n+two\n"
+        self.assertEqual(
+            [test.reverse_adjust_line_according_to_diff(patch, line) for line in (1, 2, 3, 4)],
+            [1, 1, 1, 2]
+        )
+
     def test_reverse_find_matching_lineno_between_files_at_commits(self):
         test = HistoryMixin()
         when(test).to_short_path("old.py").thenReturn("old.py")

@@ -668,7 +668,7 @@ class HistoryMixin(mixin_base):
             if metadata.to_length == 0:
                 to_start += 1
             elif metadata.from_length == 0:
-                to_start -= 1
+                from_start += 1
             from_end = from_start + metadata.from_length
             to_end = to_start + metadata.to_length
 
