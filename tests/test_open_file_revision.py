@@ -188,9 +188,7 @@ class TestOpenFileRevision(DeferrableTestCase):
             return "/repo/older.py"
 
         when(module.GitCommand).to_short_hash("123abcd").thenReturn("123abcd")
-        when(module.GitCommand).resolve("HEAD", short=True).thenReturn("cafef00d")
-        head = FileRevision("cafef00d", path)
-        when(module.GitCommand).check_path_at_older_commit(head, "123abcd").thenAnswer(resolve)
+        when(module.GitCommand).check_path_from_head(path, "123abcd").thenAnswer(resolve)
         target = FileRevision("123abcd", "/repo/older.py")
         when(module.GitCommand).previous_revision(target).thenAnswer(lambda rev: threads.append(current_thread()))
         when(module.GitCommand).get_file_content_at_commit("/repo/older.py", "123abcd").thenReturn("old text")
@@ -229,7 +227,7 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         # A hunk already supplies the exact path. Reconstructing it from the
         # current checkout is not only unnecessary, it could pick a reused name.
         self.addCleanup(unstub)
-        when(module.GitCommand).check_path_at_older_commit(...).thenRaise(AssertionError("Unexpected lookup"))
+        when(module.GitCommand).check_path_from_head(...).thenRaise(AssertionError("Unexpected lookup"))
         walks = []
         walk = HistoryMixin._walk_revisions
 
@@ -272,4 +270,4 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         revision.run_command("gs_show_file_at_commit_open_previous_commit")
         self.assertEqual(module.current_revision(revision), old)
         self.assertEqual(revision.settings().get("git_savvy.file_path"), os.path.join(self._temp_dir, "new.txt"))
-        verify(module.GitCommand, times=0).check_path_at_older_commit(...)
+        verify(module.GitCommand, times=0).check_path_from_head(...)

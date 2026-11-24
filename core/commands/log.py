@@ -276,7 +276,7 @@ class gs_log_action(PanelActionMixin, WindowCommand):
         file_path = self._file_path
         assert file_path
         commit_hash = self._commit_hash
-        historical_path = self.check_path_at_older_commit(self.revision_at_head(file_path), commit_hash)
+        historical_path = self.check_path_from_head(file_path, commit_hash)
         position = capture_cur_position(view) if self.file_path == file_path else None
         if position is not None:
             row, col, offset = position
@@ -304,7 +304,7 @@ class gs_log_action(PanelActionMixin, WindowCommand):
     def checkout_file_at_commit(self):
         assert self._file_path
         file_path = (
-            self.check_path_at_older_commit(self.revision_at_head(self._file_path), self._commit_hash)
+            self.check_path_from_head(self._file_path, self._commit_hash)
             if self.project_settings.get("log_follow_rename") else
             self._file_path
         )

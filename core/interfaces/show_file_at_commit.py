@@ -574,7 +574,7 @@ def get_previous_commit(
 
 
 def revision_for_worktree_path(cmd: GitCommand, commit_hash: CommitHash, file_path: FullPath) -> FileRevision:
-    filename = cmd.check_path_at_older_commit(cmd.revision_at_head(file_path), commit_hash)
+    filename = cmd.check_path_from_head(file_path, commit_hash)
     return FileRevision(commit_hash, filename)
 
 

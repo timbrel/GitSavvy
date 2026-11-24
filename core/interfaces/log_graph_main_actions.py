@@ -751,10 +751,9 @@ class gs_log_graph_action(GsWindowCommand):
         file_path: FullPath | None = None
     ):
         if file_path:
-            head = self.revision_at_head(file_path)
-            base_path = self.check_path_at_older_commit(head, self.resolve_commitish(base_commit))
+            base_path = self.check_path_from_head(file_path, self.resolve_commitish(base_commit))
             target_path = (
-                self.check_path_at_older_commit(head, self.resolve_commitish(target_commit))
+                self.check_path_from_head(file_path, self.resolve_commitish(target_commit))
                 if target_commit else
                 file_path
             )
@@ -785,7 +784,7 @@ class gs_log_graph_action(GsWindowCommand):
 
     def checkout_file_at_commit(self, commit_hash: ShortHash, file_path: FullPath):
         file_path = (
-            self.check_path_at_older_commit(self.revision_at_head(file_path), commit_hash)
+            self.check_path_from_head(file_path, commit_hash)
             if self.project_settings.get("log_follow_rename") else
             file_path
         )

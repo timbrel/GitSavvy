@@ -233,7 +233,7 @@ class gs_diff(GsWindowCommand):
                 target_commit = settings.get("git_savvy.show_file_at_commit_view.commit")
                 if file_path:
                     file_path = historical_path if historical_path and file_path == self.file_path else (
-                        self.check_path_at_older_commit(self.revision_at_head(file_path), target_commit)
+                        self.check_path_from_head(file_path, target_commit)
                     )
                     previous = self.previous_revision(FileRevision(target_commit, file_path))
                     base_commit = previous.commit_hash if previous else self.empty_tree_oid()

@@ -268,8 +268,7 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
     def test_find_matching_lineno_in_file_history_from_worktree(self):
         test = HistoryMixin()
-        when(test).resolve("HEAD", short=True).thenReturn("cafe123")
-        when(test).check_path_at_older_commit(FileRevision("cafe123", "new.py"), "abc123").thenReturn("old.py")
+        when(test).check_path_from_head("new.py", "abc123").thenReturn("old.py")
         when(test).reverse_find_matching_lineno_between_files(
             ("abc123", "old.py"),
             (None, "new.py"),
@@ -283,9 +282,8 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
     def test_find_matching_lineno_in_file_history_between_commits(self):
         test = HistoryMixin()
-        when(test).resolve("HEAD", short=True).thenReturn("cafe123")
-        when(test).check_path_at_older_commit(FileRevision("cafe123", "new.py"), "abc123").thenReturn("old.py")
-        when(test).check_path_at_older_commit(FileRevision("cafe123", "new.py"), "def456").thenReturn("new.py")
+        when(test).check_path_from_head("new.py", "abc123").thenReturn("old.py")
+        when(test).check_path_from_head("new.py", "def456").thenReturn("new.py")
         when(test).find_matching_lineno_between_files(
             ("abc123", "old.py"),
             ("def456", "new.py"),
