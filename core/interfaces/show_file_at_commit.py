@@ -382,7 +382,7 @@ def update_status_bar(
 
 
 def update_reference_document(cmd: GitCommand, view: sublime.View, target: FileRevision) -> None:
-    previous = get_previous_revision(cmd, view, target)
+    previous = get_previous_revision(view, target, cmd.previous_revision)
     set_reference_to_previous(cmd, view, target, previous)
 
 
@@ -407,7 +407,7 @@ class gs_show_file_at_commit_open_previous_commit(GsTextCommand):
         view = self.view
 
         current = current_revision(view)
-        previous = get_previous_revision(self, view, current)
+        previous = get_previous_revision(view, current, self.previous_revision)
         if not previous:
             flash(view, "No older commit found.")
             return
@@ -514,12 +514,12 @@ def keep_info_popup_state(view: sublime.View) -> Iterator[None]:
 
 
 def get_previous_revision(
-    cmd: GitCommand, view: sublime.View, rev: FileRevision, *, limit: int | None = None
+    view: sublime.View, rev: FileRevision, lookup: Callable[[FileRevision], FileRevision | None]
 ) -> FileRevision | None:
     for older, newer in revision_edges(view).items():
         if newer == rev:
             return older
-    previous = cmd.previous_revision(rev, limit=limit)
+    previous = lookup(rev)
     if previous:
         remember_revision_edges(view, {previous: rev})
     return previous

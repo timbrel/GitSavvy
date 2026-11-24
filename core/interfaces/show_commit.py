@@ -323,7 +323,7 @@ class gs_show_commit_open_previous_commit(GsTextCommand):
 
         if file_path:
             revision = show_file_at_commit.revision_for_worktree_path(self, commit_hash, file_path)
-            previous = show_file_at_commit.get_previous_revision(self, view, revision)
+            previous = show_file_at_commit.get_previous_revision(view, revision, self.previous_revision)
             previous_commit = previous.commit_hash if previous else None
         else:
             previous_commit = show_file_at_commit.get_previous_commit(self, view, commit_hash)

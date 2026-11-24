@@ -1036,7 +1036,9 @@ class gs_inline_diff_previous_commit(GsTextCommand):
                 flash(view, "Already on the initial revision.")
                 return
 
-        previous = show_file_at_commit.get_previous_revision(self, view, target, limit=2)
+        previous = show_file_at_commit.get_previous_revision(
+            view, target, lambda rev: self.previous_revision(rev, limit=2)
+        )
         set_inline_revisions(settings, previous, target)
 
         pos = capture_cur_position(view)

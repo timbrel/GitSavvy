@@ -895,7 +895,9 @@ def open_blame_neighbor(cmd: GsTextCommand, direction: Literal["older", "newer"]
     shown = shown_revision(cmd)
     if direction == "older":
         if shown:
-            neighbor = revision_nav.get_previous_revision(cmd, cmd.view, shown, limit=BLAME_HISTORY_LIMIT)
+            neighbor = revision_nav.get_previous_revision(
+                cmd.view, shown, lambda rev: cmd.previous_revision(rev, limit=BLAME_HISTORY_LIMIT)
+            )
         else:
             revision_nav.remember_branch_hint_for(cmd.view, "HEAD")
             neighbor = cmd.recent_revision_at_head(cmd.file_path, limit=BLAME_HISTORY_LIMIT)
