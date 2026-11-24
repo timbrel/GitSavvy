@@ -4,7 +4,7 @@ import subprocess
 import sublime
 
 from unittesting import DeferrableTestCase
-from GitSavvy.tests.mockito import unstub, verify, when
+from GitSavvy.tests.mockito import ANY, unstub, verify, when
 
 from GitSavvy.core import git_command, git_future, runtime
 from GitSavvy.core.exceptions import GitSavvyError
@@ -167,7 +167,7 @@ class TestGitTimeout(DeferrableTestCase):
         command.git("status", working_dir=".", show_panel=show_panel, **kwargs)
         self.assertEqual(observed, [expected])
         verify(git_command.command_log).start_command(
-            ".", "git status", process, show_spinner=spinner
+            ".", "git status", process, started_at=ANY(float), show_spinner=spinner
         )
         unstub()
 
@@ -179,14 +179,24 @@ class TestCommandLogTracking(DeferrableTestCase):
     def test_tracks_the_managed_process_lifetime(self):
         process = FailingProcess(b"", b"")
         process.returncode = 0
-        when(git_command.subprocess).Popen(...).thenReturn(process)
+        now = 1.0
+
+        def spawn(*args, **kwargs):
+            nonlocal now
+            now += 0.038
+            return process
+
+        when(git_command.time).perf_counter().thenAnswer(lambda: now)
+        when(git_command.subprocess).Popen(...).thenAnswer(spawn)
         when(git_command.command_log).start_command(...).thenReturn(42)
         when(git_command.command_log).finish_command(...)
 
         TimeoutGitCommand().git("status", working_dir=".")
 
-        verify(git_command.command_log).start_command(...)
-        verify(git_command.command_log).finish_command(42, False)
+        verify(git_command.command_log).start_command(
+            ".", "git status", process, started_at=1.0, show_spinner=ANY
+        )
+        verify(git_command.command_log).finish_command(42, False, finished_at=1.038)
 
     def test_calls_outside_worker_do_not_request_a_spinner(self):
         process = FailingProcess(b"", b"")
@@ -199,7 +209,7 @@ class TestCommandLogTracking(DeferrableTestCase):
         TimeoutGitCommand().git("status", working_dir=".")
 
         verify(git_command.command_log).start_command(
-            ".", "git status", process, show_spinner=False
+            ".", "git status", process, started_at=ANY(float), show_spinner=False
         )
 
     def test_tracks_just_the_proc_handoffs_with_a_waiter(self):
