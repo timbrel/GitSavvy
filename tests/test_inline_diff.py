@@ -1,6 +1,7 @@
 import sublime
 from unittesting import DeferrableTestCase
 
+from GitSavvy.core.git_mixins import history
 from GitSavvy.core.parse_diff import SplittedDiff
 import GitSavvy.core.interfaces.inline_diff as module
 from GitSavvy.tests.mockito import ANY, unstub, when, verify
@@ -141,6 +142,42 @@ class FakeView:
 
 
 class TestInlineDiffRevisions(DeferrableTestCase):
+    def test_previous_from_worktree_reads_only_two_changes_per_step_across_rename(self):
+        self.addCleanup(unstub)
+        view = sublime.active_window().new_file()
+        self.addCleanup(view.close)
+        when(module).capture_cur_position(view).thenReturn(None)
+        settings = view.settings()
+        tip = module.FileRevision("fade332", "/repo/inline-renamed.txt")
+        older = module.FileRevision("fade331", "/repo/inline-old.txt")
+        settings.set("git_savvy.file_path", tip.filename)
+        cmd = module.gs_inline_diff_previous_commit(view)
+        for rev in (tip, older):
+            self.addCleanup(history.file_history.pop, rev, None)
+            self.addCleanup(history.commit_info_cache.pop, rev.commit_hash, None)
+        when(view).run_command("gs_inline_diff_refresh", ...)
+        when(cmd).to_full_path("inline-old.txt").thenReturn(older.filename)
+        log = ("log", "--topo-order", ANY, "-z", "-2")
+        follow = (None, "--follow", "--name-status", "--")
+        old_record = f"\x1e{older.commit_hash}\x1fdate\x1fcreate\0\nA\0inline-old.txt\0"
+        when(cmd).git(*log, "HEAD", *follow, tip.filename).thenReturn(
+            f"\x1e{tip.commit_hash}\x1fdate\x1frename\0\nR100\0inline-old.txt\0inline-renamed.txt\0" + old_record
+        )
+        when(cmd).git(*log, older.commit_hash, *follow, older.filename).thenReturn(old_record)
+
+        cmd.run(None)
+
+        self.assertEqual(module.inline_revision(settings, "target"), tip)
+        self.assertEqual(module.inline_revision(settings, "base"), older)
+        verify(cmd, times=1).git(...)  # The HEAD walk also found the base.
+
+        cmd.run(None)
+
+        self.assertEqual(module.inline_revision(settings, "target"), older)
+        self.assertIsNone(module.inline_revision(settings, "base"))
+        self.assertEqual(settings.get("git_savvy.file_path"), tip.filename)
+        verify(cmd, times=2).git(...)
+
     def test_historical_diff_reads_the_base_blob_under_its_own_name(self):
         self.addCleanup(unstub)
         view = sublime.active_window().new_file()

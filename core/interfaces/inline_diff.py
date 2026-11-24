@@ -264,9 +264,9 @@ class gs_inline_diff(GsWindowCommand):
         file_path = settings.get("git_savvy.file_path")
         target_commit = settings.get("git_savvy.show_file_at_commit_view.commit")
         target_path = settings.get("git_savvy.show_file_at_commit_view.historical_filepath") or (
-            self.check_path_at_older_commit(self.revision_at_head(file_path), target_commit)
+            self.check_path_from_head(file_path, target_commit)
         )
-        previous = self.previous_revision(FileRevision(target_commit, target_path))
+        previous = self.previous_revision(FileRevision(target_commit, target_path), limit=2)
         self.window.run_command("gs_inline_diff_open", {
             "repo_path": repo_path,
             "file_path": file_path,
@@ -303,7 +303,7 @@ class gs_inline_diff(GsWindowCommand):
         target_path = file_path
         target = FileRevision(target_commit, target_path)
         file_path = self.guess_worktree_path(target)
-        previous = self.previous_revision(target)
+        previous = self.previous_revision(target, limit=2)
         cur_pos = Position(
             jump_position.line - 1,
             jump_position.col - 1,
@@ -347,13 +347,13 @@ class gs_inline_diff_open(GsWindowCommand):
     ) -> None:
         active_view = self.window.active_view()
         if target_commit and not target_path:
-            target_path = self.check_path_at_older_commit(self.revision_at_head(file_path), target_commit)
+            target_path = self.check_path_from_head(file_path, target_commit)
         if base_commit and not base_path:
-            target = (
-                FileRevision(target_commit, target_path or file_path) if target_commit else
-                self.revision_at_head(file_path)
-            )
-            base_path = self.check_path_at_older_commit(target, base_commit)
+            if target_commit:
+                assert target_path
+                base_path = self.check_path_at_older_commit(FileRevision(target_commit, target_path), base_commit)
+            else:
+                base_path = self.check_path_from_head(file_path, base_commit)
         this_id = (repo_path, file_path, base_commit, target_commit, base_path, target_path)
         for view in self.window.views():
             if compute_identifier_for_view(view) == this_id:
@@ -1026,7 +1026,7 @@ class gs_inline_diff_previous_commit(GsTextCommand):
         file_path: FullPath = settings.get("git_savvy.file_path")
         if is_interactive_diff(view):
             show_file_at_commit.remember_branch_hint_for(view, "HEAD")
-            target = self.recent_revision(self.revision_at_head(file_path))
+            target = self.recent_revision_at_head(file_path, limit=2)
             if not target:
                 flash(view, "No historical version of that file found.")
                 return
@@ -1036,7 +1036,7 @@ class gs_inline_diff_previous_commit(GsTextCommand):
                 flash(view, "Already on the initial revision.")
                 return
 
-        previous = show_file_at_commit.get_previous_revision(self, view, target)
+        previous = show_file_at_commit.get_previous_revision(self, view, target, limit=2)
         set_inline_revisions(settings, previous, target)
 
         pos = capture_cur_position(view)
