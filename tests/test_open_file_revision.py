@@ -231,9 +231,9 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         walks = []
         walk = HistoryMixin._walk_revisions
 
-        def counted(cmd, rev, *args, **kwargs):
-            walks.append((rev, current_thread()))
-            return walk(cmd, rev, *args, **kwargs)
+        def counted(cmd, start, filename, **kwargs):
+            walks.append((FileRevision(start, filename), current_thread()))
+            return walk(cmd, start, filename, **kwargs)
 
         self.addCleanup(setattr, HistoryMixin, "_walk_revisions", walk)
         HistoryMixin._walk_revisions = counted

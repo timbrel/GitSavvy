@@ -185,7 +185,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         self.assertEqual(result, module.NextRevision(None, "The correlated branch removed is gone."))
 
     def test_reference_document_loads_previous_historical_path(self) -> None:
-        when(self.cmd).previous_revision(self.target).thenReturn(FileRevision("older", "/repo/old.py"))
+        when(self.cmd).previous_revision(self.target, limit=None).thenReturn(FileRevision("older", "/repo/old.py"))
         when(self.cmd).get_file_content_at_commit(
             "/repo/old.py", "older"
         ).thenReturn("previous content")
@@ -197,7 +197,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         self.assertIn(self.view, module.views_with_reference_document)
 
     def test_initial_revision_uses_empty_reference_document(self) -> None:
-        when(self.cmd).previous_revision(self.target).thenReturn(None)
+        when(self.cmd).previous_revision(self.target, limit=None).thenReturn(None)
         when(self.view).set_reference_document("")
 
         module.update_reference_document(self.cmd, self.view, self.target)

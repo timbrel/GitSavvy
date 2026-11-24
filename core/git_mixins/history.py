@@ -713,10 +713,10 @@ class HistoryMixin(mixin_base):
         try:
             info = commit_info_cache[commit_hash]
         except KeyError:
-            history = self._walk_commits(commit_hash)
-            if not history:
+            entry = next(self._history_entries(commit_hash, None, None, limit=1), None)
+            if entry is None:
                 raise ValueError(f"no history reachable from {commit_hash!r}")
-            info = commit_info_cache[history[0]]
+            info = commit_info_cache[entry.short_hash]
         return CommitInfo(commit_hash, info.subject, info.date)
 
     def commit_subject_and_date_from_patch(self, patch: str) -> CommitInfo:
@@ -750,22 +750,36 @@ class HistoryMixin(mixin_base):
         return self.resolve(current_commit, short=True)
 
     def revision_at_head(self, filename: FullPath) -> FileRevision:
-        return FileRevision(self.resolve("HEAD", short=True), filename)
+        return FileRevision(self.resolve("HEAD"), filename)
+
+    def recent_revision_at_head(self, filename: FullPath, *, limit: int | None = None) -> FileRevision | None:
+        """Walk from today's HEAD; cache the returned revisions, never HEAD."""
+        history = self._walk_revisions("HEAD", filename, limit=limit)
+        return history[0] if history else None
 
     def recent_revision(self, rev: FileRevision) -> FileRevision | None:
         """Most recent change to this file *at or before* rev (inclusive)."""
         return self._file_history_at(rev).recent
 
-    def previous_revision(self, rev: FileRevision) -> FileRevision | None:
-        """Most recent change *before* rev, with the filename at that change."""
-        return self._file_history_at(rev).previous
+    def previous_revision(self, rev: FileRevision, *, limit: int | None = None) -> FileRevision | None:
+        """Most recent change *before* rev. Limit cold reads to 2 for a single step."""
+        return self._file_history_at(rev, limit=limit).previous
 
-    def _file_history_at(self, rev: FileRevision) -> FileHistory:
+    def _file_history_at(self, rev: FileRevision, *, limit: int | None = None) -> FileHistory:
         try:
             return file_history[rev]
         except KeyError:
-            self._walk_revisions(rev)
-            return file_history[rev]
+            history = self._walk_revisions(rev.commit_hash, rev.filename, limit=limit)
+            if not history:
+                info = FileHistory(None, None)
+            else:
+                recent = history[0]
+                info = (
+                    file_history[recent] if same_hash(rev.commit_hash, recent.commit_hash)
+                    else FileHistory(recent, recent)
+                )
+            file_history[rev] = info
+            return info
 
     def recent_commit_for_line_range(
         self,
@@ -810,7 +824,7 @@ class HistoryMixin(mixin_base):
         if same_hash(rev.commit_hash, tip):
             return {}
         tip_path = self.check_path_at_newer_commit(rev, tip)
-        history = self._walk_revisions(FileRevision(tip, tip_path), stop_at=rev.commit_hash)
+        history = self._walk_revisions(tip, tip_path, stop_at=rev.commit_hash)
         if history and same_hash(history[-1].commit_hash, rev.commit_hash):
             if history[-1].filename != rev.filename:
                 return None
@@ -870,44 +884,40 @@ class HistoryMixin(mixin_base):
         ]
 
     def _walk_commits(self, start: str, stop_at: str | None = None) -> list[ShortHash]:
-        history = [e.short_hash for e in self._history_entries(start, None, stop_at)]
+        history = [e.short_hash for e in self._history_entries(start, None, stop_at, limit=HISTORY_PAGE_SIZE + 1)]
         for newer, older in pairwise(history):
             previous_by_commit[newer] = older
         if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
             previous_by_commit[history[-1]] = None
         return history
 
-    def _walk_revisions(self, rev: FileRevision, stop_at: str | None = None) -> list[FileRevision]:
+    def _walk_revisions(
+        self, start: str, filename: FullPath, *, limit: int | None = None, stop_at: str | None = None
+    ) -> list[FileRevision]:
+        if limit is None:
+            limit = HISTORY_PAGE_SIZE + 1
+        if limit < 2:
+            raise ValueError("a revision walk needs room for its predecessor")
         history = []
-        filename = rev.filename
-        for entry in self._history_entries(rev.commit_hash, filename, stop_at):
+        for entry in self._history_entries(start, filename, stop_at, limit=limit):
             history.append(FileRevision(entry.short_hash, filename))
             if entry.status and entry.status.to_path is not None:
                 filename = self.to_full_path(entry.status.from_path)
         for newer, older in pairwise(history):
             file_history[newer] = FileHistory(newer, older)
         # The last record is lookahead (or the stop), unless Git ran out.
-        if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
+        if history and stop_at is None and len(history) < limit:
             root = history[-1]
             file_history[root] = FileHistory(root, None)
 
-        if stop_at is None:
-            if not history:
-                file_history[rev] = FileHistory(None, None)
-            else:
-                recent = history[0]
-                file_history[rev] = (
-                    file_history[recent] if same_hash(rev.commit_hash, recent.commit_hash)
-                    else FileHistory(recent, recent)
-                )
         return history
 
     def _history_entries(
-        self, start: str, filename: FullPath | None, stop_at: str | None
+        self, start: str, filename: FullPath | None, stop_at: str | None, *, limit: int
     ) -> Iterator[FileHistoryEntry]:
         output = self.git(
             "log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s", "-z",
-            None if stop_at else f"-{HISTORY_PAGE_SIZE + 1}",
+            None if stop_at else f"-{limit}",
             start, f"^{stop_at}^@" if stop_at else None,
             *(("--follow", "--name-status", "--", filename) if filename else ())
         )

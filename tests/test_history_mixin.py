@@ -208,6 +208,7 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
         result = test.commit_subject_and_date("c3")
 
+        verify(test).git("log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s", "-z", "-1", "c3", None)
         self.assertEqual(result, CommitInfo("c3", "fetched", "2026-5-7"))
         self.assertIn("c3", commit_info_cache)
 
@@ -406,6 +407,19 @@ class TestRevisionWalk(DeferrableTestCase):
         self.assertEqual(cmd.previous_revision(middle), old)
         self.assertEqual(cmd.commit_subject_and_date(middle.commit_hash).subject, "first rename")
         self.assertEqual(calls, [])
+
+        # HEAD moves without us pinning it for a cache key. A two-record
+        # walk establishes a backward link, but not that its lookahead is a root.
+        git("checkout", "-q", "feature")
+        calls.clear()
+        self.assertEqual(cmd.recent_revision_at_head(new.filename, limit=2), new)
+        self.assertEqual(cmd.previous_revision(new, limit=2), middle)
+        self.assertEqual(cmd.commit_subject_and_date(new.commit_hash).subject, "second rename")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-2", calls[0])
+        self.assertIn("HEAD", calls[0])
+        git("checkout", "-q", "main")
+        self.assertIsNone(cmd.recent_revision_at_head(new.filename, limit=2))
 
         # At an untouched snapshot, 'recent' and 'previous' coincide.
         self.assertEqual(cmd.recent_revision(tip), new)

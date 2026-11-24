@@ -157,7 +157,7 @@ def prepare_revision(
             short_hash = cmd.to_short_hash(commit_hash)
             target = revision_for_worktree_path(cmd, short_hash, filepath)
         else:
-            recent = cmd.recent_revision(cmd.revision_at_head(filepath))
+            recent = cmd.recent_revision_at_head(filepath)
             if not recent:
                 return None
             target = recent
@@ -513,11 +513,13 @@ def keep_info_popup_state(view: sublime.View) -> Iterator[None]:
             view.run_command("gs_show_file_at_commit_open_info_popup")
 
 
-def get_previous_revision(cmd: GitCommand, view: sublime.View, rev: FileRevision) -> FileRevision | None:
+def get_previous_revision(
+    cmd: GitCommand, view: sublime.View, rev: FileRevision, *, limit: int | None = None
+) -> FileRevision | None:
     for older, newer in revision_edges(view).items():
         if newer == rev:
             return older
-    previous = cmd.previous_revision(rev)
+    previous = cmd.previous_revision(rev, limit=limit)
     if previous:
         remember_revision_edges(view, {previous: rev})
     return previous
