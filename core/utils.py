@@ -210,8 +210,12 @@ def line_indentation(line):
 
 STARTUPINFO = None
 if sys.platform == "win32":
+    # Git uses pipes; avoid allocating a hidden Windows console for every call.
+    GIT_CREATIONFLAGS = subprocess.CREATE_NO_WINDOW
     STARTUPINFO = subprocess.STARTUPINFO()
     STARTUPINFO.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+else:
+    GIT_CREATIONFLAGS = 0
 
 
 def open_worktree_in_new_window(
