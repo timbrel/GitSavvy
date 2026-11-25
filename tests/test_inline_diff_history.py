@@ -3,6 +3,7 @@ import subprocess
 
 import sublime
 
+from GitSavvy.core.settings import app_settings
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 
 
@@ -48,6 +49,29 @@ class TestHistoricalInlineDiff(GitRepoTestCase):
             view.run_command("gs_inline_diff_next_commit")
             self.assertEqual(self.contents(view), "base line\ntarget line\n")
             view.close()
+
+    def test_forward_step_maps_the_cursor_with_the_displayed_whitespace_policy(self):
+        setting = "inline_diff_ignore_eol_whitespaces"
+        self.addCleanup(app_settings.set, setting, app_settings.get(setting))
+        app_settings.set(setting, True)
+        path = Path(self._temp_dir, "spaces.txt")
+        path.write_text("first\nlast\n")
+        self.git("add", path.name)
+        self.git("commit", "-m", "Add two lines")
+        initial = self.git("rev-parse", "--short", "HEAD")
+        path.write_text("first  \ninserted\nlast\n")
+        self.git("commit", "-am", "Insert a line and add trailing spaces")
+        self.window.run_command("gs_inline_diff_open", {
+            "repo_path": self._temp_dir, "file_path": str(path), "target_commit": initial,
+            "target_path": str(path), "syntax": "Packages/Text/Plain text.tmLanguage"
+        })
+        view = self.window.active_view()
+        self.addCleanup(view.close)
+        view.sel().clear()
+        view.sel().add(view.text_point(1, 2))
+        view.run_command("gs_inline_diff_next_commit")
+        self.assertEqual(self.contents(view), "first\ninserted\nlast\n")
+        self.assertEqual(view.rowcol(view.sel()[0].b), (2, 2))
 
     def test_return_from_history_to_staged_diff(self):
         path = Path(self._temp_dir, "stage.txt")

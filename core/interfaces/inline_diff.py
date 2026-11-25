@@ -423,15 +423,19 @@ class gs_inline_diff_refresh(GsTextCommand):
     are not supported in `cached` mode.
     """
 
-    def run(self, edit, sync=True, match_position=None, raw_diff=None):
-        # type: (sublime.Edit, bool, Optional[Position], Optional[str]) -> None
+    def run(
+        self, edit: sublime.Edit, sync: bool = True, match_position: Position | None = None,
+        raw_diff: str | None = None, position_at_base: bool = False
+    ) -> None:
         if sync:
-            self._run(sync, match_position, raw_diff)
+            self._run(sync, match_position, raw_diff, position_at_base)
         else:
-            enqueue_on_worker(self._run, sync, match_position, raw_diff)
+            enqueue_on_worker(self._run, sync, match_position, raw_diff, position_at_base)
 
-    def _run(self, runs_on_ui_thread, match_position, raw_diff):
-        # type: (bool, Optional[Position], Optional[str]) -> None
+    def _run(
+        self, runs_on_ui_thread: bool, match_position: Position | None, raw_diff: str | None,
+        position_at_base: bool = False
+    ) -> None:
         settings = self.view.settings()
         file_path = settings.get("git_savvy.file_path")
         in_cached_mode = settings.get("git_savvy.inline_diff_view.in_cached_mode")
@@ -501,6 +505,10 @@ class gs_inline_diff_refresh(GsTextCommand):
             original_content = ""
         else:
             original_content = self.get_file_content_at_commit(base_path or file_path, base_commit)
+        if position_at_base and match_position:
+            row, col, offset = match_position
+            line = self.adjust_line_according_to_hunks(diff, row + 1)
+            match_position = Position(line - 1, col, offset)
         inline_diff_contents, hunks = self.get_inline_diff_contents(original_content, diff)
 
         _title = INLINE_DIFF_CACHED_TITLE if in_cached_mode else INLINE_DIFF_TITLE
@@ -1090,21 +1098,17 @@ class gs_inline_diff_next_commit(GsTextCommand):
             return
         set_inline_revisions(settings, current if target else None, target)
         pos = capture_cur_position(view)
-        diff = None
         if pos:
             row, col, offset = pos
             line_no, col_no = translate_pos_from_diff_view_to_file(view, row + 1, col + 1)
-            if target:
-                diff = self.no_context_diff_between_files(current, target)
-                line_no = self.adjust_line_according_to_diff(diff, line_no)
-            else:
+            if not target:
                 line_no = self.find_matching_lineno_between_files(current, (None, file_path), line_no)
             pos = Position(line_no - 1, col_no - 1, offset)
 
         self.view.run_command("gs_inline_diff_refresh", {
             "match_position": pos,
             "sync": True,
-            "raw_diff": diff
+            "position_at_base": bool(target)
         })
         if target:
             flash(view, "On commit {}".format(target.commit_hash))
