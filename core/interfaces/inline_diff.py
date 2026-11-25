@@ -191,19 +191,20 @@ class gs_inline_diff(GsWindowCommand):
                 "match_position": cur_pos
             })
 
-    def open_from_diff_view(self, view):
-        # type: (sublime.View) -> None
+    def open_from_diff_view(self, view: sublime.View) -> None:
         settings = view.settings()
         repo_path = settings.get("git_savvy.repo_path")
         cached = settings.get("git_savvy.diff_view.in_cached_mode")
         cursor = view.sel()[0].b
 
-        jump_position = diff.jump_position_to_file(
-            view,
-            SplittedDiff.from_view(view),
-            cursor
-        )
+        base_commit = settings.get("git_savvy.diff_view.base_commit")
+        target_commit = settings.get("git_savvy.diff_view.target_commit")
+        patch = SplittedDiff.from_view(view)
+        jump_position = diff.jump_position_to_file(view, patch, cursor)
         if not jump_position:
+            if base_commit or target_commit:
+                flash(view, "Place the cursor in a hunk with a target file to open its inline diff.")
+                return
             # Try to recover, maybe the diff is clean etc.
             file_path = settings.get("git_savvy.file_path")
             if not file_path:
@@ -226,15 +227,17 @@ class gs_inline_diff(GsWindowCommand):
 
         file_path = self.to_full_path(jump_position.filename, repo_path)
         syntax_file = guess_syntax_for_file(self.window, file_path)
-        base_commit = settings.get("git_savvy.diff_view.base_commit")
-        target_commit = settings.get("git_savvy.diff_view.target_commit")
+        if base_commit and "..." in base_commit and not target_commit:
+            left, _, right = base_commit.partition("...")
+            target_commit = right or "HEAD"
+            base_commit = self.git("merge-base", left or "HEAD", target_commit).strip()
 
         cur_pos = Position(
             jump_position.line - 1,
             jump_position.col - 1,
             y_offset(view, cursor)
         )
-        if cached:
+        if cached and not target_commit:
             row, col, offset = cur_pos
             new_row = self.find_matching_lineno(None, None, row + 1, file_path) - 1
             cur_pos = Position(new_row, col, offset)
@@ -243,8 +246,18 @@ class gs_inline_diff(GsWindowCommand):
             base_commit = None
         base_commit = self.resolve_commitish(base_commit) if base_commit else None
         target_commit = self.resolve_commitish(target_commit) if target_commit else None
-        # The hunk gives the filename on its target side, not a worktree anchor.
         target = FileRevision(target_commit, file_path) if target_commit else None
+        base_path = settings.get("git_savvy.diff_view.base_path")
+        if target and base_commit:
+            header = patch.head_for_pt(cursor)
+            assert header
+            if old_name := header.from_filename():
+                base_path = self.to_full_path(old_name, repo_path)
+            elif "--- /dev/null\n" in header.text:
+                base_path = None
+            else:
+                flash(view, "Could not read the base filename from the hunk.")
+                return
         self.window.run_command("gs_inline_diff_open", {
             "repo_path": repo_path,
             "file_path": self.guess_worktree_path(target) if target else file_path,
@@ -252,7 +265,8 @@ class gs_inline_diff(GsWindowCommand):
             "cached": bool(cached),
             "match_position": cur_pos,
             "base_commit": base_commit,
-            "base_path": settings.get("git_savvy.diff_view.base_path"),
+            "base_path": base_path,
+            "base_file_absent": bool(target and base_commit and not base_path),
             "target_commit": target_commit,
             "target_path": file_path if target else None,
         })
@@ -343,17 +357,18 @@ class gs_inline_diff_open(GsWindowCommand):
         base_commit: CommitHash | None = None,
         target_commit: CommitHash | None = None,
         base_path: FullPath | None = None,
-        target_path: FullPath | None = None
+        target_path: FullPath | None = None,
+        base_file_absent: bool = False
     ) -> None:
-        active_view = self.window.active_view()
         if target_commit and not target_path:
             target_path = self.check_path_from_head(file_path, target_commit)
-        if base_commit and not base_path:
+        if base_commit and not base_path and not base_file_absent:
             if target_commit:
                 assert target_path
                 base_path = self.check_path_at_older_commit(FileRevision(target_commit, target_path), base_commit)
             else:
                 base_path = self.check_path_from_head(file_path, base_commit)
+        active_view = self.window.active_view()
         this_id = (repo_path, file_path, base_commit, target_commit, base_path, target_path)
         for view in self.window.views():
             if compute_identifier_for_view(view) == this_id:
@@ -423,18 +438,18 @@ class gs_inline_diff_refresh(GsTextCommand):
         base_commit = settings.get("git_savvy.inline_diff_view.base_commit")
         target_commit = settings.get("git_savvy.inline_diff_view.target_commit")
         ignore_eol_ws = self.app_settings.get("inline_diff_ignore_eol_whitespaces", True)
-        base_path = settings.get("git_savvy.inline_diff_view.base_path") or file_path
+        base_path = settings.get("git_savvy.inline_diff_view.base_path")
         target_path = settings.get("git_savvy.inline_diff_view.target_path") or file_path
 
         if raw_diff is None:
-            if target_commit and base_commit and base_path != target_path:
+            if target_commit and base_commit and base_path and base_path != target_path:
                 endpoints = [
                     f"{base_commit}:{self.to_short_path(base_path)}",
                     f"{target_commit}:{self.to_short_path(target_path)}",
                 ]
             elif target_commit:
-                endpoints = [base_commit or self.empty_tree_oid(), target_commit, "--", target_path]
-            elif base_commit and base_path != file_path:
+                endpoints = [base_commit if base_path else self.empty_tree_oid(), target_commit, "--", target_path]
+            elif base_commit and base_path and base_path != file_path:
                 endpoints = [f"{base_commit}:{self.to_short_path(base_path)}", "--", file_path]
             else:
                 endpoints = [base_commit, "--", file_path]
@@ -481,13 +496,11 @@ class gs_inline_diff_refresh(GsTextCommand):
 
         if in_cached_mode and not target_commit:
             original_content = self.get_file_content_at_commit(file_path, "HEAD")
-        elif target_commit and not base_commit:
-            # For historical diffs, not having a `base_commit` means we
-            # have reached the initial revision of a file. The base content
-            # we're coming from is thus the empty "".
+        elif target_commit and not base_path:
+            # Both an initial revision and a range addition have an empty preimage.
             original_content = ""
         else:
-            original_content = self.get_file_content_at_commit(base_path, base_commit)
+            original_content = self.get_file_content_at_commit(base_path or file_path, base_commit)
         inline_diff_contents, hunks = self.get_inline_diff_contents(original_content, diff)
 
         _title = INLINE_DIFF_CACHED_TITLE if in_cached_mode else INLINE_DIFF_TITLE
@@ -1100,8 +1113,9 @@ class gs_inline_diff_next_commit(GsTextCommand):
 
 
 def inline_revision(settings: sublime.Settings, side: Literal["base", "target"]) -> FileRevision | None:
-    if commit := settings.get(f"git_savvy.inline_diff_view.{side}_commit"):
-        path = settings.get(f"git_savvy.inline_diff_view.{side}_path") or settings.get("git_savvy.file_path")
+    commit = settings.get(f"git_savvy.inline_diff_view.{side}_commit")
+    path = settings.get(f"git_savvy.inline_diff_view.{side}_path")
+    if commit and path:
         return FileRevision(commit, path)
     return None
 
