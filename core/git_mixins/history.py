@@ -459,6 +459,8 @@ class HistoryMixin(mixin_base):
 
     def check_path_from_head(self, filename: FullPath, older_commit: CommitHash) -> FullPath:
         """Start the rename walk at HEAD without resolving a moving cache key."""
+        if older_commit == "HEAD":
+            return filename
         return self._follow_path_back(filename, "HEAD", older_commit)
 
     def _follow_path_back(self, filename: FullPath, start: str, older_commit: CommitHash) -> FullPath:
