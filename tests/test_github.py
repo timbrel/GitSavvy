@@ -140,6 +140,23 @@ class TestMissingPullRequestHead(DeferrableTestCase):
         getattr(verify(command), action)()
 
 
+    def test_invalid_branch_template_warns_and_prompts_with_default(self):
+        future = mock()
+        when(future).result(4.0).thenReturn({"number": 42, "head": {"ref": "topic"}})
+        window = mock()
+        command = mock({
+            "pr_": future, "window": window,
+            "app_settings": {"github_pr_branch_name_template": "{unknown}"},
+        })
+        when(window).status_message(...).thenReturn(None)
+        when(pull_request).show_single_line_input_panel(...).thenReturn(None)
+
+        gs_github_pull_request.on_select_action(command, 1)
+
+        verify(window).status_message("Invalid github_pr_branch_name_template; using the default.")
+        verify(pull_request).show_single_line_input_panel("Enter branch name for PR 42:", "pr/#42-topic", ...)
+
+
     def test_detached_checkout_fetches_base_repo_pr_ref(self):
         window = mock()
         command = mock({
@@ -157,14 +174,21 @@ class TestMissingPullRequestHead(DeferrableTestCase):
         verify(window).run_command("gs_checkout_branch", {"branch": "FETCH_HEAD"})
 
 
-    @p.expand([(1, True), (2, False)])
-    def test_branch_action_suggests_pr_number(self, index, checkout):
+    @p.expand([
+        (1, True, {}, "diff-split-view", "octocat", "pr/#42-diff-split-view"),
+        (2, False, {}, None, "octocat", "pr/#42"),
+        (1, True, {"github_pr_branch_name_template": "{shortuser}/#{nr}-{branch}"},
+         "topic", "jane.doe-smith", "jds/#42-topic"),
+        (2, False, {"github_pr_branch_name_template": "{user}/{shortuser}/{nr}"},
+         "topic", "octocat", "octocat/octocat/42"),
+    ])
+    def test_branch_action_suggests_pr_name(self, index, checkout, settings, ref, user, suggested_name):
         future = mock()
-        when(future).result(4.0).thenReturn({"number": 42, "head": {"repo": None}})
-        command = mock({"pr_": future})
+        when(future).result(4.0).thenReturn({"number": 42, "head": {"ref": ref}, "user": {"login": user}})
+        command = mock({"pr_": future, "app_settings": settings})
         callbacks = []
         when(pull_request).show_single_line_input_panel(
-            "Enter branch name for PR 42:", "pr-42", ...
+            "Enter branch name for PR 42:", suggested_name, ...
         ).thenAnswer(lambda caption, name, callback: callbacks.append(callback))
         when(command).create_branch_for_pr("chosen-name", checkout=checkout).thenReturn(None)
 

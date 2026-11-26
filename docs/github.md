@@ -81,7 +81,16 @@ This command will create a pull request in the browser on the integrated GitHub 
 
 This command will display all open pull requests for the integrated GitHub remote.  Once you have made a selection, you can either checkout the pull request as a detached HEAD, checkout the pull request as a local branch, create a branch but not check it out, view the diff of the pull request, or open the pull request in the browser.
 
+### Local branch names for PRs
 
+When you create a local review branch, GitSavvy suggests an editable name such as `pr/#2136-diff-split-view`. In the graph, place the cursor on `#2136` and press `o` to open the PR in your browser, or hover over `#2136` for a tooltip.
+
+To change the suggestion, set `github_pr_branch_name_template` in your GitSavvy settings. The default is `pr/#{nr}-{branch}`. Keep `#{nr}` in custom templates so the graph recognizes the PR reference.
+
+- `{nr}`: PR number, without the `#`.
+- `{branch}`: source branch name. If unavailable, the default suggests `pr/#2136` without a trailing dash.
+- `{user}`: PR author's GitHub login.
+- `{shortuser}`: initials of a dot- or dash-separated login (`jane-doe` → `jd`); a login like `octocat` stays unchanged.
 
 ## `issues integration in commit view`
 

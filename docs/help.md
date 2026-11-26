@@ -143,6 +143,7 @@ If you run into any issues not addressed here, please feel free to [open an issu
 - [github: open issues](github.md#github-open-issues)
 - [github: create pull request](github.md#github-create-pull-request)
 - [github: review pull request](github.md#github-review-pull-request)
+  - [Local branch names for PRs](github.md#local-branch-names-for-prs)
 - [issues integration in commit view](github.md#issues-integration)
 - [contributors integration in commit view](github.md#contributors-integration)
 

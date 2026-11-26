@@ -1,3 +1,4 @@
+import re
 import sublime
 from webbrowser import open as open_in_browser
 import urllib
@@ -115,14 +116,28 @@ class gs_github_pull_request(GsWindowCommand, git_mixins.GithubRemotesMixin):
         elif idx == -1:
             return
 
-        head_repo = self.pr["head"]["repo"]
-        if head_repo is None:
-            branch_name = "pr-{}".format(self.pr["number"])
-        elif head_repo["owner"]["login"] == self.base_remote.owner:
-            # don't add prefix for integrated remote
-            branch_name = self.pr["head"]["ref"]
-        else:
-            branch_name = "{}-{}".format(head_repo["owner"]["login"], self.pr["head"]["ref"])
+        default_template = "pr/#{nr}-{branch}"
+        template = self.app_settings.get("github_pr_branch_name_template", default_template)
+        branch = self.pr["head"].get("ref") or ""
+        user = (self.pr.get("user") or {}).get("login") or ""
+        parts = re.split(r"[.-]", user)
+        fields = {
+            "nr": self.pr["number"],
+            "branch": branch,
+            "user": user,
+            "shortuser": user if len(parts) == 1 else "".join(p[:1] for p in parts),
+        }
+        try:
+            branch_name = template.format(**fields)
+        except (LookupError, ValueError, AttributeError, TypeError) as e:
+            message = "Invalid github_pr_branch_name_template; using the default."
+            print(f"GitSavvy: {message} Template {template!r}: {e}")
+            self.window.status_message(message)
+            template = default_template
+            branch_name = template.format(**fields)
+
+        if not branch and template.endswith("-{branch}"):
+            branch_name = branch_name.rstrip("-")
 
         if idx == 1:
             show_single_line_input_panel(
