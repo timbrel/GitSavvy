@@ -7,6 +7,7 @@ import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.tests.mockito import unstub, verify, when
+from GitSavvy.core import history_navigation as nav
 from GitSavvy.core.interfaces import show_file_at_commit as module
 from GitSavvy.core.file_history import FileRevision
 from GitSavvy.core.view import Position
@@ -173,19 +174,38 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
 
     def test_missing_branch_hint_reports_disappeared_branch(self) -> None:
         branch = "refs/heads/removed"
-        module.remember_branch_hint_for(self.view, branch)
+        nav.anchor_on_branch(self.view, branch, self.target.commit_hash)
         error = module.GitSavvyError(
             "Could not pin branch tip", cmd=["git", "rev-parse", "--verify", "--short", branch],
             stderr="fatal: Needed a single revision", show_panel=False
         )
         when(self.cmd).next_revisions(self.target, branch).thenRaise(error)
 
-        result = module.get_next_revision(self.cmd, self.view, self.target)
+        result = nav.get_next_revision(self.cmd, self.view, self.target)
 
         self.assertEqual(result, module.NextRevision(None, "The correlated branch removed is gone."))
 
+    def test_n_consumes_preloaded_walk_anchored_before_the_line_jump(self):
+        self.view.settings().set(nav.BRANCH_ANCHOR, "opening-commit")
+        newer = FileRevision("newer", self.target.filename)
+        branch = "refs/heads/pr"
+        when(self.cmd).get_branch_hint_for_commit("opening-commit").thenReturn(branch)
+        when(self.cmd).next_revisions(self.target, branch).thenReturn({self.target: newer})
+        cmd = module.gs_show_file_at_commit_open_next_commit(self.view)
+        when(cmd).navigate(self.target, module.NextRevision(newer))
+
+        nav.navigation_for(self.view).warm_branch(self.cmd.get_branch_hint_for_commit)
+        module.forward_walk(self.cmd, self.view, self.target)
+        cmd.run(None)
+        yield lambda: nav.trail_for(self.view).next_revision("/repo/current.py", self.target) == newer
+
+        verify(self.cmd, times=1).get_branch_hint_for_commit(...)
+        verify(self.cmd, times=1).next_revisions(...)
+        verify(cmd).navigate(self.target, module.NextRevision(newer))
+
     def test_reference_document_loads_previous_historical_path(self) -> None:
-        when(self.cmd).previous_revision(self.target).thenReturn(FileRevision("older", "/repo/old.py"))
+        older = FileRevision("older", "/repo/old.py")
+        when(self.cmd).previous_revision(self.target).thenReturn(older)
         when(self.cmd).get_file_content_at_commit(
             "/repo/old.py", "older"
         ).thenReturn("previous content")

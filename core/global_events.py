@@ -6,6 +6,7 @@ from sublime_plugin import EventListener, WindowCommand
 from .interfaces import util as interface_util
 from .theme_generator import migrate_color_scheme
 from . import app_state
+from .history_navigation import close_navigation
 from .settings import SettingsMixin
 from .utils import focus_view
 
@@ -63,6 +64,7 @@ class GsInterfaceFocusEventListener(EventListener):
 
     def on_close(self, view):
         SEEN.discard(view.id())
+        close_navigation(view)
         settings = view.settings()
         if settings.get("git_savvy.interface") is not None:
             view.run_command("gs_interface_close")

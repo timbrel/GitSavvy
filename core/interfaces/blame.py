@@ -11,7 +11,7 @@ import unicodedata
 import sublime
 from sublime_plugin import EventListener
 
-from . import show_file_at_commit as revision_nav
+from .. import history_navigation as revision_nav
 from . import util as interface_util
 from ..commands.navigate import GsNavigateBase
 from ..fns import filter_
@@ -150,7 +150,6 @@ COMPACT_BLAME_FORMATS: tuple[_CompactBlameFormat, ...] = ("hash", "date", "messa
 DEFAULT_BLAME_FORMAT: _CompactBlameFormat = COMPACT_BLAME_FORMATS[0]
 UNCOMMITTED_HASHES = {"0" * 40, "0" * 64}
 BLAME_TITLE = "BLAME: {}{}"
-# Read three predecessors per log without paying for a full --follow page on the UI thread.
 _navigation_info_by_view_id: Dict[sublime.ViewId, NavigationInfo] = {}
 
 
@@ -348,6 +347,8 @@ class gs_blame(GsTextCommand):
         )
         for view in self.window.views():
             if compute_identifier_for_view(view) == this_id:
+                if commit_hash_:
+                    revision_nav.inherit_navigation(active_view, view, commit_hash_)
                 focus_view(view)
                 run_as_text_command(scroll_to_lineno, view, lineno, offset)
                 break
@@ -370,7 +371,8 @@ class gs_blame(GsTextCommand):
                 }
             )
 
-            revision_nav.pass_next_commits_info_along(active_view, to=view)
+            if commit_hash_:
+                revision_nav.inherit_navigation(active_view, view, commit_hash_)
             view.run_command("gs_blame_refresh", {"scroll_to": (lineno, offset)})
             interface_util.handle_vintageous(view)
 
@@ -395,7 +397,8 @@ class gs_blame_open_log(GsTextCommand):
 
         if shown_commit:
             try:
-                branch_hint = revision_nav.get_branch_hint_for_view(self, view, shown_commit)
+                nav = revision_nav.navigation_for(view)
+                branch_hint = nav.branch_for(shown_commit, self.get_branch_hint_for_commit)
             except ValueError:
                 branch_hint = shown_commit
         else:
@@ -895,12 +898,11 @@ def open_blame_neighbor(cmd: GsTextCommand, direction: Literal["older", "newer"]
     shown = shown_revision(cmd)
     if direction == "older":
         if shown:
-            neighbor = revision_nav.get_previous_revision(
-                cmd.view, shown, cmd.previous_revision
-            )
+            neighbor = revision_nav.previous_revision_for_view(cmd, cmd.view, shown)
         else:
-            revision_nav.remember_branch_hint_for(cmd.view, "HEAD")
             neighbor = cmd.recent_revision(cmd.file_path)
+            if neighbor:
+                revision_nav.anchor_on_branch(cmd.view, "HEAD", neighbor.commit_hash)
         if not neighbor:
             cmd.window.status_message("Already on the oldest revision.")
             return
@@ -1017,6 +1019,7 @@ def focus_cursor_origin(cmd: GsTextCommand, *, before: bool) -> None:
     if shown == target:
         return
     view = cmd.view
+    revision_nav.navigation_for(view).enter_at(shown.commit_hash if shown else origin.commit_hash)
     remember_blame_navigation(view, {
         "commit_hash": shown.commit_hash if shown else None,
         "historical_filepath": shown.filename if shown else None,

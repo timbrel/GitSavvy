@@ -8,6 +8,7 @@ from . import diff
 from ..debug import dprint
 from .. import intra_line_colorizer
 from ..fns import filter_, unique
+from ..history_navigation import reset_navigation
 from GitSavvy.core.base_commands import GsWindowCommand
 from ..runtime import enqueue_on_worker, ensure_on_ui, throttled
 from ..view import replace_view_content, scroll_to_pt, y_offset
@@ -144,6 +145,8 @@ class gs_show_commit_info(GsWindowCommand):
 
 def _draw(window, view, text, commit, from_log_graph):
     # type: (sublime.Window, sublime.View, str, str, bool) -> None
+    # The graph/log selection is a new entry, not a step by the panel.
+    reset_navigation(view)
     with restore_viewport_position(view, commit):
         replace_view_content(view, text)
 

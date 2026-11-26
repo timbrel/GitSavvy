@@ -115,8 +115,12 @@ def plugin_unloaded() -> None:
     from .core import app_state, cat_file, git_activity, worker_occupancy
     from .core.commands.context_menu import stop_context_menu_watcher
     from .github import ci_status
+    from .core.history_navigation import shutdown_navigation
     try:
-        cat_file.shutdown()
+        try:
+            shutdown_navigation()
+        finally:
+            cat_file.shutdown()
     finally:
         worker_occupancy.on_plugin_unload()
         git_activity.shutdown()

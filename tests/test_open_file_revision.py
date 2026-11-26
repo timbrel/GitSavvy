@@ -276,6 +276,7 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         self.assertIsNot(walks[0][1], current_thread())
 
         revision.run_command("gs_show_file_at_commit_open_next_commit")
+        yield lambda: module.current_revision(revision) != old
         self.assertEqual(
             module.current_revision(revision), FileRevision(renamed, os.path.join(self._temp_dir, "new.txt"))
         )

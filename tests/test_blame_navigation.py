@@ -145,7 +145,7 @@ class TestBlameNavigation(DeferrableTestCase):
         cmd = blame.gs_blame_open_next_commit(self.view)
         cmd.window = self.view.window()
         branch = "refs/heads/topic"
-        blame.revision_nav.remember_branch_hint_for(self.view, branch)
+        blame.revision_nav.anchor_on_branch(self.view, branch, self.shown.commit_hash)
         when(cmd).next_revisions(self.shown, branch).thenReturn({})
         when(cmd).resolve(branch).thenReturn("123")
         when(cmd).resolve("HEAD").thenReturn("456")

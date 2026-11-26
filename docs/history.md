@@ -15,6 +15,20 @@ On selection of a commit you can choose from the following options:
 - `Diff commit`: Display the diff between the commit and the working directory.
 - `Diff commit (cached)`: Display the diff between the commit and staged changes in the index.
 
+## Walking a reviewed branch
+
+When you open a commit from a branch in the graph, `p` and `n` walk that
+history without changing your checkout. Open a file revision from the patch,
+then switch to Inline Diff or Blame: the new view follows the same branch,
+but its position is independent. You can close the original commit view and
+keep walking in the file view.
+
+In Show Commit, a step follows the commit log. In a file view, a step follows
+changes to that file, including renames. So `n` need not visit the same commit
+in both views. It retraces a known step first; when looking for a newer change
+beyond the known steps, it can find a commit added to the branch since you
+opened the view.
+
 ## `git: log current file`
 
 Performs a similar function to `git: log`, but restricts your search to the history of the currently open file.  Has additional option upon selection of a commit:
