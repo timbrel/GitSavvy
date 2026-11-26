@@ -6,9 +6,9 @@ from threading import current_thread, Event
 import sublime
 from unittesting import DeferrableTestCase
 
-from GitSavvy.core import history_pages, view_open
+from GitSavvy.core import history_navigation as nav, history_pages, view_open
 from GitSavvy.core.interfaces import show_file_at_commit as module
-from GitSavvy.core.file_history import FileRevision
+from GitSavvy.core.file_history import FileHistoryEntry, FileRevision
 from GitSavvy.tests.mockito import ANY, unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 
@@ -201,6 +201,123 @@ class TestWaitingView(DeferrableTestCase):
     def finish_with_existing_revision(self):
         self.future.set_result(module.Revision("/repo/test", FileRevision("abc", "/repo/old"), None, None, None))
         self.ticks.pop()()
+
+
+class TestPendingRevisionNavigation(DeferrableTestCase):
+    def setUp(self):
+        self.window = sublime.active_window()
+        self.addCleanup(unstub)
+        self.source = self.make_view()
+        self.path = "/repo/file"
+        self.x = FileRevision("ccc3", self.path)
+        self.parent = FileRevision("aaa2", self.path)
+        self.source.settings().set("git_savvy.commit_hash", self.x.commit_hash)
+        nav.anchor_on_branch(self.source, "topic", "aaa4")
+        self.original = nav.navigation_for(self.source)
+        nav.trail_for(self.source).remember_revisions(self.path, self.x, {self.parent: self.x})
+
+        def stream(cmd, start, *args, **kwargs):
+            for commit in (start, "ccc3", "aaa2" if start == "aaa4" else "bbb2"):
+                yield FileHistoryEntry(commit, "date", commit, None)
+
+        when(history_pages).stream_history(...).thenAnswer(stream)
+        module.GitContext.for_view(self.source).previous_commit("aaa4")
+        when(module.GitContext).to_short_hash("ccc3").thenReturn("ccc3")
+        when(module.GitContext).get_revision_content(self.x).thenReturn("file at X")
+        when(module.GitContext).previous_revision(...).thenRaise(AssertionError("lost opening trail"))
+        when(module).enqueue_on_worker(...)
+        self.addCleanup(setattr, module, "OPEN_BUDGET", module.OPEN_BUDGET)
+        module.OPEN_BUDGET = 0
+        self.future = module.AbortableFuture()
+        self.ticks = []
+
+        def delay(load):
+            self.prepare = load
+            return self.future
+
+        when(view_open).run_as_abortable_future(...).thenAnswer(delay)
+        schedule = sublime.set_timeout
+        when(sublime).set_timeout(...).thenAnswer(schedule)
+        when(sublime).set_timeout(ANY, 250).thenAnswer(lambda fn, ms: self.ticks.append(fn))
+
+    def make_view(self):
+        view = self.window.new_file()
+        view.set_scratch(True)
+        view.settings().set("git_savvy.repo_path", sublime.packages_path())
+        self.addCleanup(view.close)
+        return view
+
+    def open_revision(self):
+        self.window.focus_view(self.source)
+        self.window.run_command("gs_show_file_at_commit", {
+            "filepath": self.path, "historical_filepath": self.path, "commit_hash": "ccc3"
+        })
+        waiting = self.window.active_view()
+        self.addCleanup(waiting.close)
+        self.assertTrue(waiting.settings().get("git_savvy.loading_revision_view"))
+        self.tick = self.ticks.pop()
+        return waiting
+
+    def deliver(self):
+        self.future.set_result(self.prepare())
+        self.tick()
+
+    def assert_opening_route(self, view):
+        self.assertIs(nav.navigation_for(view), self.original)
+        self.assertEqual(nav.navigation_for(view).branch, "topic")
+        self.assertEqual(nav.trail_for(view).previous_revision(self.path, self.x), self.parent)
+        self.assertEqual(module.GitContext.for_view(view).previous_commit("ccc3"), "aaa2")
+
+    def test_last_source_closes_before_prepare_populates_placeholder(self):
+        waiting = self.open_revision()
+        wrong = FileRevision("bbb2", self.path)
+        nav.trail_for(self.source).remember_revisions(self.path, wrong, {wrong: self.x})
+        self.source.close()
+        self.deliver()
+        self.assertEqual(waiting.substr(sublime.Region(0, waiting.size())), "file at X")
+        self.assert_opening_route(waiting)
+
+    def make_revision_sibling(self):
+        sibling = self.make_view()
+        settings = sibling.settings()
+        settings.set("git_savvy.file_path", self.path)
+        settings.set(module.HISTORICAL_FILEPATH, self.path)
+        settings.set("git_savvy.show_file_at_commit_view.commit", "ccc3")
+        settings.set("git_savvy.show_file_at_commit_view", True)
+        nav.inherit_navigation(self.source, sibling, "ccc3")
+        return sibling
+
+    def test_reused_sibling_adopts_opening_route_after_origin_changes(self):
+        sibling = self.make_revision_sibling()
+        wrong = FileRevision("bbb2", self.path)
+        nav.trail_for(sibling).remember_revisions(self.path, wrong, {wrong: self.x})
+        module.GitContext.for_view(sibling).previous_commit("bbb4")
+        waiting = self.open_revision()
+        nav.trail_for(self.source).remember_revisions(self.path, wrong, {wrong: self.x})
+        nav.anchor_on_branch(self.source, "other", "bbb4")
+        self.deliver()
+        self.assertFalse(waiting.is_valid())
+        self.assertEqual(self.window.active_view(), sibling)
+        self.assert_opening_route(sibling)
+        self.assertEqual(nav.navigation_for(self.source).branch, "other")
+
+    def test_orphaned_reuse_drops_last_claim_without_populating_placeholder(self):
+        sibling = self.make_revision_sibling()
+        waiting = self.open_revision()
+        self.source.close()
+        sibling.close()
+        self.deliver()
+        self.assertIsNone(self.future.result().text)
+        self.assertTrue(self.original.pages._closed)
+        self.assertNotIn(waiting, self.window.views())
+
+    def test_closed_placeholder_drops_last_claim_on_late_success(self):
+        waiting = self.open_revision()
+        self.source.close()
+        waiting.close()
+        self.deliver()
+        self.assertFalse(self.original._members)
+        self.assertTrue(self.original.pages._closed)
 
 
 class TestOpenFileRevision(DeferrableTestCase):

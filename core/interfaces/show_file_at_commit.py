@@ -13,8 +13,8 @@ from ..exceptions import AbortedGitCall
 from ..fns import chain, filter_
 from ..history_navigation import (
     HistoryNavigation, HistoryTrail, NextRevision, branch_hint_is_gone, commit_is_not_on_branch_msg,
-    correlated_branch_is_gone_msg, fetch_next_on_branch, friendly_branch_hint, inherit_navigation,
-    navigation_for, previous_revision_for_view, source_trail, trail_for,
+    correlated_branch_is_gone_msg, fetch_next_on_branch, friendly_branch_hint,
+    navigation_for, previous_revision_for_view, trail_for,
 )
 from ..git_future import AbortableFuture, run_as_abortable_future
 from ..runtime import (
@@ -52,7 +52,7 @@ __all__ = (
 )
 
 
-from typing import Dict, Iterator, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, NamedTuple, Optional, Set, Tuple
 
 
 WAIT_LINK = "git_savvy.revision_command_log"
@@ -121,21 +121,22 @@ class gs_show_file_at_commit(GsWindowCommand):
                 lang = view.settings().get('syntax')
 
         open_views = {compute_identifier_for_view(v) for v in window.views()}
-        origin = source_trail(view)
         started = time.monotonic()
-        load = ViewPreparation(window, view, lambda cmd: prepare_revision(
+        load = ViewPreparation(window, view, lambda cmd, origin: prepare_revision(
             cmd, filepath, historical_filepath, commit_hash, position, fix_position, open_views, origin
         ))
+        from_patch = bool(view and view.settings().get("git_savvy.show_commit_view"))
+        finish = partial(finish_open, load, lang, from_patch)
         # Block M: no key handling, painting or placeholder during this wait.
         done, _ = wait([load.future], timeout=OPEN_BUDGET)
         if done:
-            finish_open(load, lang)
+            finish(None)
             return
 
         display_path = filepath or historical_filepath
         assert display_path
         waiting = new_revision_buffer(load.context, display_path, commit_hash)
-        await_slow_revision(load, waiting, lang, started)
+        await_slow_revision(load, waiting, started, finish)
 
 
 class Revision(NamedTuple):
@@ -188,7 +189,8 @@ def prepare_revision(
 
 
 def await_slow_revision(
-    load: ViewPreparation[Revision | None], waiting: sublime.View, syntax: str | None, started: float
+    load: ViewPreparation[Revision | None], waiting: sublime.View, started: float,
+    finish: Callable[[sublime.View | None], sublime.View | None]
 ) -> None:
     window = load.context.window
 
@@ -200,7 +202,7 @@ def await_slow_revision(
             waiting.erase_regions(WAIT_LINK)
             shown = None
             try:
-                shown = finish_open(load, syntax, buffer=waiting)
+                shown = finish(waiting)
             finally:
                 if shown != waiting:
                     waiting.close()
@@ -213,42 +215,40 @@ def await_slow_revision(
 
 
 def finish_open(
-    load: ViewPreparation[Revision | None], syntax: str | None, *, buffer: sublime.View | None = None
+    load: ViewPreparation[Revision | None], syntax: str | None, from_patch: bool, buffer: sublime.View | None
 ) -> sublime.View | None:
+    cmd = load.context
     try:
-        return load.display(lambda cmd, revision: show_revision(cmd, revision, syntax, buffer=buffer))
+        with load.result() as revision:
+            if revision is None:
+                cmd.window.status_message("No older revision of this file found.")
+                return None
+
+            file_path, target, position, text, previous = revision
+            if existing := find_revision_view(cmd, target):
+                if buffer is None or cmd.window.active_view() == buffer:
+                    focus_view(existing)
+                if position:
+                    run_as_text_command(apply_position, existing, *position)
+                if load.attach(existing, reused=True):
+                    discard_forward_walk(existing)
+                return existing
+
+            if text is None:
+                return None  # The view that already held this revision has closed.
+            view = buffer or new_revision_buffer(cmd, file_path, target.commit_hash)
+            configure_revision_view(cmd, view, file_path, target, syntax)
+            display_revision(cmd, view, target, text, position)
+            load.attach(view)
+            if previous:
+                trail_for(view).remember_revisions(file_path, target, {previous: target})
+            if from_patch:
+                navigation_for(view).warm_branch(cmd.get_branch_hint_for_commit)
+            enqueue_on_worker(set_reference_to_previous, cmd, view, target, previous)
+            return view
     except AbortedGitCall:
-        load.context.window.status_message("Loading the revision was aborted.")
+        cmd.window.status_message("Loading the revision was aborted.")
         return None
-
-
-def show_revision(
-    cmd: GitContext, revision: Revision | None,
-    syntax: str | None, *, buffer: sublime.View | None = None
-) -> sublime.View | None:
-    if revision is None:
-        cmd.window.status_message("No older revision of this file found.")
-        return None
-
-    file_path, target, position, text, previous = revision
-    if existing := find_revision_view(cmd, target):
-        inherit_navigation(cmd.view, existing, target.commit_hash)
-        if buffer is None or cmd.window.active_view() == buffer:
-            focus_view(existing)
-        if position:
-            run_as_text_command(apply_position, existing, *position)
-        return None  # Focused an existing view; nothing was populated by this open.
-
-    if text is not None:
-        view = buffer or new_revision_buffer(cmd, file_path, target.commit_hash)
-        configure_revision_view(cmd, view, file_path, target, syntax)
-        if previous:
-            trail_for(view).remember_revisions(file_path, target, {previous: target})
-        display_revision(cmd, view, target, text, position)
-        enqueue_on_worker(set_reference_to_previous, cmd, view, target, previous)
-        return view
-
-    return None
 
 
 def find_revision_view(cmd: GitContext, target: FileRevision) -> sublime.View | None:
@@ -279,9 +279,6 @@ def configure_revision_view(
     settings.set("git_savvy.show_file_at_commit_view.commit", target.commit_hash)
     settings.set("git_savvy.show_file_at_commit_view", True)
     settings.erase("git_savvy.loading_revision_view")
-    inherit_navigation(cmd.view, view, target.commit_hash)
-    if cmd.view and cmd.view.settings().get("git_savvy.show_commit_view"):
-        navigation_for(view).warm_branch(cmd.get_branch_hint_for_commit)
 
 
 def draw_waiting_view(view: sublime.View, window: sublime.Window, elapsed: float) -> None:

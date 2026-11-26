@@ -1,6 +1,7 @@
 """The investigation shared by historical views, not their displayed positions."""
 from __future__ import annotations
 
+from copy import copy
 import re
 from threading import Lock
 from typing import Callable, NamedTuple, TYPE_CHECKING, TypeVar
@@ -51,16 +52,37 @@ def inherit_navigation(origin: sublime.View | None, to: sublime.View, entry: str
     """Join the origin's investigation, or keep the destination's own entry point."""
     source = _source_navigation(origin)
     if origin and source and source.repo == to.settings().get("git_savvy.repo_path"):
-        if _by_view.get(to.id()) is not source:
-            close_navigation(to)
-            trail = source._members[to] = source._members[origin].derive(to, entry or _shown_commit(to))
-            _by_view[to.id()] = source
+        if origin != to:
+            source._adopt(source._members[origin], _shown_commit(origin), to, entry or _shown_commit(to))
             source.pages.inherit(origin, to)
-            source._save_anchor()
-            source._save_branch()
-            trail.save()
     elif entry is not None:
         navigation_for(to).enter_at(entry)
+
+
+class PendingNavigation:
+    """Retain the origin's investigation and route while its destination is being prepared."""
+
+    def __init__(self, origin: sublime.View | None) -> None:
+        self._source = source = _source_navigation(origin)
+        self.trail: HistoryTrail | None = None
+        self._position: str | None = None
+        if source and origin:
+            self.trail = source._members[origin].copy_for_open()
+            self._position = _shown_commit(origin)
+            source._pending += 1
+
+    def attach(self, view: sublime.View) -> bool:
+        source = self._source
+        if source and self.trail and source.repo == view.settings().get("git_savvy.repo_path"):
+            source._adopt(self.trail, self._position, view, _shown_commit(view))
+            return True
+        return False
+
+    def close(self) -> None:
+        if source := self._source:
+            self._source = None
+            source._pending -= 1
+            source._close_if_unused()
 
 
 def source_trail(view: sublime.View | None) -> HistoryTrail | None:
@@ -84,7 +106,7 @@ def anchor_on_branch(view: sublime.View, branch: str, entry: str) -> None:
     if nav.branch == branch:
         nav.enter_at(entry)
         return
-    if len(nav._members) > 1 or nav.branch is not None or nav.anchor is not None:
+    if nav._pending or len(nav._members) > 1 or nav.branch is not None or nav.anchor is not None:
         reset_navigation(view)
         view.settings().set(BRANCH_ANCHOR, entry)
         nav = navigation_for(view)
@@ -96,10 +118,7 @@ def close_navigation(view: sublime.View) -> None:
     if nav := _by_view.pop(view.id(), None):
         del nav._members[view]
         nav.pages.release(view)
-        if not nav._members:
-            if nav._lookup:
-                nav._lookup.abort()
-            nav.pages.close()
+        nav._close_if_unused()
 
 
 def reset_navigation(view: sublime.View) -> None:
@@ -134,12 +153,28 @@ def _shown_commit(view: sublime.View) -> str | None:
 class HistoryNavigation:
     def __init__(self, view: sublime.View) -> None:
         self.pages: HistoryPages = HistoryPages()
+        self._pending = 0
         self._members = {view: HistoryTrail(view)}
         settings = view.settings()
         self.repo: str | None = settings.get("git_savvy.repo_path")
         self.anchor = _entry_commit(view)
         self.branch: str | None = settings.get(_BRANCH)
         self._lookup: AbortableFuture[str] | None = None
+
+    def _adopt(self, trail: HistoryTrail, position: str | None, to: sublime.View, entry: str | None) -> None:
+        if _by_view.get(to.id()) is not self:
+            close_navigation(to)
+        child = self._members[to] = trail.derive(to, entry, position)
+        _by_view[to.id()] = self
+        self._save_anchor()
+        self._save_branch()
+        child.save()
+
+    def _close_if_unused(self) -> None:
+        if not self._members and not self._pending:
+            if self._lookup:
+                self._lookup.abort()
+            self.pages.close()
 
     def enter_at(self, commit: str) -> None:
         with _lock:
@@ -212,9 +247,16 @@ class HistoryTrail:
         if scope and (edges := settings.get(_REVISIONS)):
             self._files[scope] = {FileRevision(*older): FileRevision(*newer) for older, newer in edges}
 
-    def derive(self, view: sublime.View, entry: str | None) -> HistoryTrail:
+    def copy_for_open(self) -> HistoryTrail:
+        with _lock:
+            trail = copy(self)
+            trail._commits = self._commits.copy()
+            trail._files = {path: edges.copy() for path, edges in self._files.items()}
+            return trail
+
+    def derive(self, view: sublime.View, entry: str | None, position: str | None) -> HistoryTrail:
         child = HistoryTrail(view)
-        same_position = entry is not None and entry == _shown_commit(self.view)
+        same_position = entry is not None and entry == position
         scope = view.settings().get(_FILE)
         with _lock:
             child._commits = self._commits.copy() if (

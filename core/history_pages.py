@@ -50,11 +50,7 @@ class HistoryPages:
             return self._views[key]
 
     def inherit(self, origin: sublime.View, destination: sublime.View) -> None:
-        source, target = origin.id(), destination.id()
-        with _changed:
-            if source in self._views and target not in self._views:
-                cursor = self._views[target] = HistoryCursor(self)
-                cursor.follow(self._views[source])
+        self.cursor(destination).follow(self.cursor(origin))
 
     def release(self, view: sublime.View) -> None:
         key = view.id()

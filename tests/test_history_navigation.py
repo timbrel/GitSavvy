@@ -92,6 +92,12 @@ class TestHistoryNavigation(DeferrableTestCase):
         self.assertEqual(first.previous_commit("right"), "left")
         self.assertEqual(second.previous_commit("right"), "root")
 
+        nav.inherit_navigation(merged, independent, "right")
+        reopened = nav.trail_for(independent)
+        self.assertEqual(reopened.previous_revision(path, right), left)
+        self.assertEqual(reopened.previous_commit("right"), "left")
+        self.assertIsNot(reopened, first)
+
     def test_reuse_only_inherits_from_a_historical_view_in_the_same_repo(self):
         target = self.view(None)
         nav.inherit_navigation(None, target, "B")

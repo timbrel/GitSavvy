@@ -300,7 +300,7 @@ class TestHistoryPages(DeferrableTestCase):
         self.install(entries)
         when(GitContext).resolve("HEAD").thenReturn("abc3")
 
-        def prepare(cmd):
+        def prepare(cmd, trail):
             tip = cmd.recent_revision(self.path)
             close_navigation(self.view)  # The origin doesn't own the pending demand.
             return cmd.previous_revision(tip)
@@ -309,7 +309,8 @@ class TestHistoryPages(DeferrableTestCase):
         yield load.future.done
         edit = load.future.result()
         self.assertEqual(edit, FileRevision("abc2", self.path))
-        load.display(lambda cmd, result: destination)
+        with load.result():
+            load.attach(destination)
         with ThreadPoolExecutor(1) as worker:
             demanded = worker.submit(dest.previous_revision, edit)
             reader = cursor_for(destination).file
@@ -337,7 +338,7 @@ class TestHistoryPages(DeferrableTestCase):
         when(pages).stream_history(...).thenAnswer(stream)
         when(pages).abort_proc(proc).thenAnswer(lambda _: aborted.set())
         when(GitContext).resolve("HEAD").thenReturn("abc4")
-        load = ViewPreparation(self.view.window(), self.view, lambda cmd: cmd.recent_revision(self.path))
+        load = ViewPreparation(self.view.window(), self.view, lambda cmd, trail: cmd.recent_revision(self.path))
         self.assertTrue(launching.wait(3))
         load.abort()
         load.abort()
@@ -431,6 +432,10 @@ class TestHistoryPages(DeferrableTestCase):
         self.assertEqual(self.cmd.previous_commit("ccc3"), "aaa2")
         self.assertEqual(sibling.previous_commit("ccc3"), "bbb2")
         self.assertEqual(self.starts, [("aaa4", None, 201), ("bbb4", None, 201)])
+
+        inherit_navigation(self.view, sibling.view, "ccc3")
+        self.assertEqual(sibling.previous_commit("ccc3"), "aaa2")
+        self.assertEqual(len(self.starts), 2)
 
     def test_queued_history_lookup_does_not_start_after_view_closes(self):
         self.view.close()
