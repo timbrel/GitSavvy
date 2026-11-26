@@ -236,7 +236,7 @@ class gs_diff(GsWindowCommand):
                     file_path = historical_path if historical_path and file_path == self.file_path else (
                         self.check_path_from_head(file_path, target_commit)
                     )
-                    previous = self.previous_revision(FileRevision(target_commit, file_path), limit=2)
+                    previous = self.previous_revision(FileRevision(target_commit, file_path))
                     base_commit = previous.commit_hash if previous else self.empty_tree_oid()
                     base_path = previous.filename if previous else None
                 else:

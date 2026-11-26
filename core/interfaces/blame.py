@@ -151,7 +151,6 @@ DEFAULT_BLAME_FORMAT: _CompactBlameFormat = COMPACT_BLAME_FORMATS[0]
 UNCOMMITTED_HASHES = {"0" * 40, "0" * 64}
 BLAME_TITLE = "BLAME: {}{}"
 # Read three predecessors per log without paying for a full --follow page on the UI thread.
-BLAME_HISTORY_LIMIT = 4
 _navigation_info_by_view_id: Dict[sublime.ViewId, NavigationInfo] = {}
 
 
@@ -897,11 +896,11 @@ def open_blame_neighbor(cmd: GsTextCommand, direction: Literal["older", "newer"]
     if direction == "older":
         if shown:
             neighbor = revision_nav.get_previous_revision(
-                cmd.view, shown, lambda rev: cmd.previous_revision(rev, limit=BLAME_HISTORY_LIMIT)
+                cmd.view, shown, cmd.previous_revision
             )
         else:
             revision_nav.remember_branch_hint_for(cmd.view, "HEAD")
-            neighbor = cmd.recent_revision_at_head(cmd.file_path, limit=BLAME_HISTORY_LIMIT)
+            neighbor = cmd.recent_revision(cmd.file_path)
         if not neighbor:
             cmd.window.status_message("Already on the oldest revision.")
             return
@@ -1007,7 +1006,7 @@ def focus_cursor_origin(cmd: GsTextCommand, *, before: bool) -> None:
     origin, lineno = cursor
     target = origin
     if before:
-        previous = cmd.previous_revision(origin, limit=2)
+        previous = cmd.previous_revision(origin)
         if not previous:
             cmd.window.status_message("Already on the oldest revision.")
             return

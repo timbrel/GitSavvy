@@ -158,7 +158,7 @@ def prepare_revision(
             short_hash = cmd.to_short_hash(commit_hash)
             target = revision_for_worktree_path(cmd, short_hash, filepath)
         else:
-            recent = cmd.recent_revision_at_head(filepath)
+            recent = cmd.recent_revision(filepath)
             if not recent:
                 return None
             target = recent
