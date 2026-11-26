@@ -1,5 +1,5 @@
 from __future__ import annotations
-from concurrent.futures import Future, wait
+from concurrent.futures import wait
 from contextlib import contextmanager
 from functools import lru_cache, partial
 import re
@@ -24,6 +24,7 @@ from ..runtime import (
 from ..types import CommitHash, FullHash, FullPath, ShortHash
 from ..ui_mixins.quick_panel import show_log_panel
 from ..utils import flash, focus_view
+from ..view_open import ViewPreparation
 from ..view import (
     apply_position, capture_cur_position, create_scratch_view, guess_syntax_for_file,
     replace_view_content, Position)
@@ -119,24 +120,22 @@ class gs_show_file_at_commit(GsWindowCommand):
             if lang is None:
                 lang = view.settings().get('syntax')
 
-        cmd = GitContext.for_view(view) if view else GitContext(window, None)
         open_views = {compute_identifier_for_view(v) for v in window.views()}
         origin = source_trail(view)
         started = time.monotonic()
-        future = run_as_abortable_future(
-            prepare_revision, cmd, filepath, historical_filepath, commit_hash, position, fix_position,
-            open_views, origin
-        )
+        load = ViewPreparation(window, view, lambda cmd: prepare_revision(
+            cmd, filepath, historical_filepath, commit_hash, position, fix_position, open_views, origin
+        ))
         # Block M: no key handling, painting or placeholder during this wait.
-        done, _ = wait([future], timeout=OPEN_BUDGET)
+        done, _ = wait([load.future], timeout=OPEN_BUDGET)
         if done:
-            finish_open(cmd, future, lang)
+            finish_open(load, lang)
             return
 
         display_path = filepath or historical_filepath
         assert display_path
-        waiting = new_revision_buffer(cmd, display_path, commit_hash)
-        await_slow_revision(cmd, waiting, future, lang, started)
+        waiting = new_revision_buffer(load.context, display_path, commit_hash)
+        await_slow_revision(load, waiting, lang, started)
 
 
 class Revision(NamedTuple):
@@ -152,6 +151,7 @@ def prepare_revision(
     commit_hash: FullHash | ShortHash | None, position: Position | None, fix_position: bool, open_views: set,
     origin: HistoryTrail | None
 ) -> Revision | None:
+    changes = None
     if historical_filepath:
         if not commit_hash:
             raise ValueError("historical_filepath requires a commit_hash")
@@ -163,7 +163,8 @@ def prepare_revision(
             short_hash = cmd.to_short_hash(commit_hash)
             target = revision_for_worktree_path(cmd, short_hash, filepath)
         else:
-            recent = cmd.recent_revision(filepath)
+            changes = cmd.iter_revisions(filepath)
+            recent = next(changes, None)
             if not recent:
                 return None
             target = recent
@@ -177,45 +178,48 @@ def prepare_revision(
         return Revision(filepath, target, position, None, None)
 
     text = cmd.get_revision_content(target)
-    previous = origin.previous_revision(filepath, target) if origin and origin.repo == cmd.repo_path else None
-    previous = previous or cmd.previous_revision(target)
+    # Wait for the reference revision, not for the rest of the page.
+    if changes is not None:
+        previous = next(changes, None)
+    else:
+        previous = origin.previous_revision(filepath, target) if origin and origin.repo == cmd.repo_path else None
+        previous = previous or cmd.previous_revision(target)
     return Revision(filepath, target, position, text, previous)
 
 
 def await_slow_revision(
-    cmd: GitContext, waiting: sublime.View, future: AbortableFuture[Revision | None],
-    syntax: str | None, started: float
+    load: ViewPreparation[Revision | None], waiting: sublime.View, syntax: str | None, started: float
 ) -> None:
+    window = load.context.window
+
     def tick() -> None:
-        if waiting.window() != cmd.window:
-            future.abort()
+        if waiting.window() != window:
+            load.abort()
             return
-        if future.done():
+        if load.future.done():
             waiting.erase_regions(WAIT_LINK)
             shown = None
             try:
-                shown = finish_open(cmd, future, syntax, buffer=waiting)
+                shown = finish_open(load, syntax, buffer=waiting)
             finally:
                 if shown != waiting:
                     waiting.close()
             return
 
-        draw_waiting_view(waiting, cmd.window, time.monotonic() - started)
+        draw_waiting_view(waiting, window, time.monotonic() - started)
         sublime.set_timeout(tick, 250)
 
     tick()
 
 
 def finish_open(
-    cmd: GitContext, future: Future[Revision | None], syntax: str | None, *, buffer: sublime.View | None = None
+    load: ViewPreparation[Revision | None], syntax: str | None, *, buffer: sublime.View | None = None
 ) -> sublime.View | None:
     try:
-        revision = future.result()
+        return load.display(lambda cmd, revision: show_revision(cmd, revision, syntax, buffer=buffer))
     except AbortedGitCall:
-        cmd.window.status_message("Loading the revision was aborted.")
+        load.context.window.status_message("Loading the revision was aborted.")
         return None
-
-    return show_revision(cmd, revision, syntax, buffer=buffer)
 
 
 def show_revision(

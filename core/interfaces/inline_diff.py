@@ -12,6 +12,7 @@ from .. import history_navigation as revision_nav
 from .. import intra_line_colorizer
 from ..commands.navigate import GsNavigateBase
 from ..git_command import GitContext
+from ..view_open import open_view
 from ..file_history import FileRevision
 from ..base_commands import GsTextCommand, GsWindowCommand
 from ..parse_diff import Hunk, SplittedDiff, UnsupportedCombinedDiff
@@ -361,16 +362,19 @@ class gs_inline_diff_open(GsWindowCommand):
             assert target_commit and target_path
             target = FileRevision(target_commit, target_path)
 
-            cmd = GitContext(self.window, origin)
-            trail = revision_nav.source_trail(origin)
-            previous = trail.previous_revision(file_path, target) if trail and trail.repo == repo_path else None
-            previous = previous or cmd.previous_revision(target)
-            view = self.open_view(
-                repo_path, file_path, syntax, cached, previous.commit_hash if previous else None,
-                target_commit, previous.filename if previous else None, target_path
-            )
-            if previous:
-                revision_nav.trail_for(view).remember_revisions(file_path, target, {previous: target})
+            def display(cmd: GitContext) -> sublime.View:
+                trail = revision_nav.source_trail(origin)
+                previous = trail.previous_revision(file_path, target) if trail and trail.repo == repo_path else None
+                previous = previous or cmd.previous_revision(target)
+                view = self.open_view(
+                    repo_path, file_path, syntax, cached, previous.commit_hash if previous else None,
+                    target_commit, previous.filename if previous else None, target_path
+                )
+                if previous:
+                    revision_nav.trail_for(view).remember_revisions(file_path, target, {previous: target})
+                return view
+
+            view = open_view(self.window, origin, display)
         else:
             if target_commit and not target_path:
                 target_path = self.check_path_from_head(file_path, target_commit)

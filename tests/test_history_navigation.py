@@ -6,6 +6,7 @@ from unittesting import DeferrableTestCase
 
 from GitSavvy.core import history_navigation as nav
 from GitSavvy.core.file_history import FileRevision
+from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 
 
@@ -49,15 +50,25 @@ class TestHistoryNavigation(DeferrableTestCase):
     def test_explicit_branch_reanchors_only_one_view(self):
         source, sibling = self.view(None), self.view(None)
         nav.anchor_on_branch(source, "topic", "C")
+        walk = nav.navigation_for(source)
         nav.trail_for(source).remember_commits("C", {"B": "C"})
+        self.addCleanup(unstub)
+        when(walk.pages).inherit(source, sibling)
+        when(walk.pages).release(...)
+        when(walk.pages).close()
         nav.inherit_navigation(source, sibling, "B")
+        verify(walk.pages).inherit(source, sibling)
 
         nav.anchor_on_branch(source, "main", "B")
         self.assertEqual(nav.navigation_for(source).anchor, "B")
         self.assertIsNone(nav.trail_for(source).next_commit("B"))
         self.assertEqual(nav.navigation_for(sibling).branch, "topic")
         self.assertEqual(nav.trail_for(sibling).next_commit("B"), "C")
+        verify(walk.pages).release(source)
+        verify(walk.pages, times=0).close()
         nav.close_navigation(sibling)
+        verify(walk.pages).release(sibling)
+        verify(walk.pages, times=1).close()
 
     def test_converging_walks_keep_their_own_neighbors_even_for_the_same_file(self):
         path = "/repo/one"

@@ -7,15 +7,16 @@ from typing import Iterator, List, Literal, NamedTuple, Optional, overload, Sequ
 
 from .. import cat_file
 from ..file_history import (
-    HISTORY_PAGE_SIZE, FileHistory, FileHistoryEntry, FileHistoryPage, FileRevision, FileStatus,
-    commit_info_cache, date_from_committer_date, file_history, same_hash
+    HISTORY_PAGE_SIZE, FileHistoryEntry, FileHistoryPage, FileRevision, FileStatus,
+    commit_info_cache, date_from_committer_date, same_hash
 )
+from ..history_reads import history_for
 from ..exceptions import AbortedGitCall, GitSavvyError
 from GitSavvy.core.dates import fuzzy
 from GitSavvy.core.fns import pairwise
 from GitSavvy.core.git_command import mixin_base
 from GitSavvy.core.parse_diff import Hunk, SplittedDiff
-from GitSavvy.core.caches import Cache, cached
+from GitSavvy.core.caches import cached
 from GitSavvy.core.types import CommitHash, FullHash, FullPath, ShortHash, ShortPath
 
 
@@ -44,9 +45,6 @@ class CommitInfo(NamedTuple):
     short_hash: ShortHash
     subject: str
     date: str
-
-
-previous_by_commit: dict[ShortHash, ShortHash | None] = Cache(maxsize=8192)
 
 
 def is_dynamic_ref(ref: Optional[str]) -> bool:
@@ -389,13 +387,6 @@ class HistoryMixin(mixin_base):
         """Follow the name at rev backwards to an ancestor tree."""
         if rev.commit_hash == older_commit:
             return rev.filename
-        known: FileRevision | None = rev
-        while known:
-            if same_hash(known.commit_hash, older_commit):
-                return known.filename
-            entry = file_history.get(known)
-            known = entry.previous if entry else None
-
         return self._follow_path_back(rev.filename, rev.commit_hash, older_commit)
 
     def check_path_from_head(self, filename: FullPath, older_commit: CommitHash) -> FullPath:
@@ -645,12 +636,12 @@ class HistoryMixin(mixin_base):
 
     def commit_subject_and_date(self, commit_hash: ShortHash) -> CommitInfo:
         try:
-            info = commit_info_cache[commit_hash]
+            info = commit_info_cache[self.repo_path, commit_hash]
         except KeyError:
             entry = next(self._history_entries(commit_hash, None, None, limit=1), None)
             if entry is None:
                 raise ValueError(f"no history reachable from {commit_hash!r}")
-            info = commit_info_cache[entry.remember_commit()]
+            info = commit_info_cache[self.repo_path, entry.remember_commit(self.repo_path)]
         return CommitInfo(commit_hash, info.subject, info.date)
 
     def commit_subject_and_date_from_patch(self, patch: str) -> CommitInfo:
@@ -673,51 +664,45 @@ class HistoryMixin(mixin_base):
 
     def previous_commit(self, current_commit: str) -> ShortHash | None:
         """Previous entry in the unfiltered, topologically ordered commit log."""
-        try:
-            return previous_by_commit[ShortHash(current_commit)]
-        except KeyError:
-            history = self._walk_commits(current_commit)
-            return previous_by_commit[history[0]] if history else None
+        if cursor := history_for(self):
+            return cursor.previous_commit(self.capture_git_context(), current_commit)
+        history = list(self._history_entries(current_commit, None, None, limit=2))
+        return history[1].remember_commit(self.repo_path) if len(history) > 1 else None
 
     def revision_at_head(self, filename: FullPath) -> FileRevision:
         return FileRevision(self.resolve("HEAD"), filename)
 
     def iter_revisions(self, start: FullPath | FileRevision) -> Iterator[FileRevision]:
         """Yield changes newest first, following renames. A path starts at today's HEAD."""
-        revision = self._recent_revision(start)
-        while revision is not None:
-            yield revision
-            revision = self._file_history_at(revision).previous
+        if cursor := history_for(self):
+            yield from cursor.iter_revisions(self.capture_git_context(), start)
+            return
+
+        tip = start if isinstance(start, FileRevision) else self.revision_at_head(start)
+        offset = 0
+        while True:
+            limit = offset + HISTORY_PAGE_SIZE + 1
+            page = self._walk_revisions(*tip, limit=limit)
+            if len(page) < limit:
+                yield from page[offset:]
+                return
+            yield from page[offset:-1]
+            offset = len(page) - 1
 
     def recent_revision(self, start: FullPath | FileRevision) -> FileRevision | None:
-        """Latest change at or before a snapshot, or from fresh HEAD for a worktree path."""
-        return self._recent_revision(start, limit=2)
+        """Latest change at or before a file revision, or from fresh HEAD for a worktree path."""
+        if cursor := history_for(self):
+            return cursor.recent_revision(self.capture_git_context(), start)
+        tip, path = start if isinstance(start, FileRevision) else ("HEAD", start)
+        page = self._walk_revisions(tip, path, limit=1)
+        return page[0] if page else None
 
     def previous_revision(self, rev: FileRevision) -> FileRevision | None:
-        """Latest change strictly before the snapshot, even if it wasn't itself a change."""
-        return self._file_history_at(rev, limit=2).previous
-
-    def _recent_revision(self, start: FullPath | FileRevision, *, limit: int | None = None) -> FileRevision | None:
-        if isinstance(start, FileRevision):
-            return self._file_history_at(start, limit=limit).recent
-        history = self._walk_revisions("HEAD", start, limit=limit)
-        return history[0] if history else None
-
-    def _file_history_at(self, rev: FileRevision, *, limit: int | None = None) -> FileHistory:
-        try:
-            return file_history[rev]
-        except KeyError:
-            history = self._walk_revisions(rev.commit_hash, rev.filename, limit=limit)
-            if not history:
-                info = FileHistory(None, None)
-            else:
-                recent = history[0]
-                info = (
-                    file_history[recent] if same_hash(rev.commit_hash, recent.commit_hash)
-                    else FileHistory(recent, recent)
-                )
-            file_history[rev] = info
-            return info
+        """Latest change strictly before rev, whether or not that commit changed the file."""
+        if cursor := history_for(self):
+            return cursor.previous_revision(self.capture_git_context(), rev)
+        changes = self._walk_revisions(*rev, limit=2)
+        return next((r for r in changes if not same_hash(r.commit_hash, rev.commit_hash)), None)
 
     def recent_commit_for_line_range(
         self,
@@ -744,7 +729,10 @@ class HistoryMixin(mixin_base):
         self, current_commit: ShortHash, branch_hint: str | None = None
     ) -> dict[ShortHash, ShortHash] | None:
         tip = self.get_branch_hint_for_commit(current_commit) if branch_hint is None else branch_hint
-        history = self._walk_commits(tip or "HEAD", stop_at=current_commit)
+        repo = self.repo_path
+        history = [entry.remember_commit(repo) for entry in self._history_entries(
+            tip or "HEAD", None, current_commit, limit=HISTORY_PAGE_SIZE + 1
+        )]
         if not history or history[-1] != current_commit:
             return None
         return {older: newer for newer, older in pairwise(history)}
@@ -757,6 +745,8 @@ class HistoryMixin(mixin_base):
         tip = self.resolve(branch or "HEAD", on_error="suppress_panel")
         if same_hash(rev.commit_hash, tip):
             return {}
+        if (cursor := history_for(self)) and (edges := cursor.forward_edges(rev, tip)) is not None:
+            return edges
         tip_path = self.check_path_at_newer_commit(rev, tip)
         history = self._walk_revisions(tip, tip_path, stop_at=rev.commit_hash)
         if history and same_hash(history[-1].commit_hash, rev.commit_hash):
@@ -764,7 +754,7 @@ class HistoryMixin(mixin_base):
                 return None
             history[-1] = rev  # preserve the caller's hash abbreviation
         elif self._commit_is_ancestor(rev.commit_hash, tip):
-            # A snapshot need not itself have changed the file. It is a
+            # The selected commit need not have changed the file. It is a
             # navigation starting point, not a previous change to cache.
             history.append(rev)
         else:
@@ -817,30 +807,14 @@ class HistoryMixin(mixin_base):
             if record and (line := record.splitlines()[0])
         ]
 
-    def _walk_commits(self, start: str, stop_at: str | None = None) -> list[ShortHash]:
-        history = [
-            e.remember_commit() for e in self._history_entries(start, None, stop_at, limit=HISTORY_PAGE_SIZE + 1)
-        ]
-        for newer, older in pairwise(history):
-            previous_by_commit[newer] = older
-        if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
-            previous_by_commit[history[-1]] = None
-        return history
-
     def _walk_revisions(
         self, start: str, filename: FullPath, *, limit: int | None = None, stop_at: str | None = None
     ) -> list[FileRevision]:
         if limit is None:
             limit = HISTORY_PAGE_SIZE + 1
-        if limit < 2:
-            raise ValueError("a revision walk needs room for its predecessor")
-        page = FileHistoryPage(filename, self.to_full_path)
+        page = FileHistoryPage(self.repo_path, filename, self.to_full_path)
         for entry in self._history_entries(start, filename, stop_at, limit=limit):
-            # Excluding stop_at's parents can hide intervening file changes.
-            # Those neighbors belong to this range, not the shared history.
-            page.append(entry, cache_previous=stop_at is None)
-        if stop_at is None and len(page.revisions) < limit:
-            page.mark_root()
+            page.append(entry)
         return page.revisions
 
     def _history_entries(

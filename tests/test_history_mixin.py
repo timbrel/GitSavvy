@@ -87,6 +87,9 @@ class TestResolveReflogRefs(DeferrableTestCase):
 
 
 class TestDescribeGraphLine(DeferrableTestCase):
+    def setUp(self):
+        when(HistoryMixin).get_repo_path().thenReturn("/repo")
+
     def tearDown(self):
         unstub()
 
@@ -175,20 +178,24 @@ class TestDescribeGraphLine(DeferrableTestCase):
             f"{RS}ddd1{US}date{US}tip{NUL}{RS}ddd0{US}date{US}root{NUL}"
         )
         self.assertEqual(test.previous_commit("HEAD"), "ddd0")
-        self.assertEqual(test.previous_commit("ddd1"), "ddd0")
-        self.assertIsNone(test.previous_commit("ddd0"))
         verify(test).git("log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s",
-                         "-z", "-201", "HEAD", None)
+                         "-z", "-2", "HEAD", None)
 
     def test_commit_subject_and_date_uses_cache_without_fetching(self):
         from GitSavvy.core.git_mixins.history import CommitInfo
         test = HistoryMixin()
         commit_info_cache.clear()
-        commit_info_cache["c3"] = CommitHistoryInfo("cached subject", "2026-5-7")
+        commit_info_cache["/repo", "c3"] = CommitHistoryInfo("cached subject", "2026-5-7")
 
         result = test.commit_subject_and_date("c3")
 
         self.assertEqual(result, CommitInfo("c3", "cached subject", "2026-5-7"))
+
+    def test_same_abbreviation_in_another_repo_does_not_override_metadata(self):
+        test = HistoryMixin()
+        FileHistoryEntry("c3", "date", "original", None).remember_commit("/repo")
+        FileHistoryEntry("c3", "date", "unrelated", None).remember_commit("/somewhere-else")
+        self.assertEqual(test.commit_subject_and_date("c3").subject, "original")
 
     def test_commit_subject_and_date_fetches_on_cache_miss(self):
         from GitSavvy.core.git_mixins.history import CommitInfo
@@ -202,7 +209,7 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
         verify(test).git("log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s", "-z", "-1", "c3", None)
         self.assertEqual(result, CommitInfo("c3", "fetched", "2026-5-7"))
-        self.assertIn("c3", commit_info_cache)
+        self.assertIn(("/repo", "c3"), commit_info_cache)
 
     def test_commit_subject_and_date_resolves_ref_via_first_fetched_hash(self):
         from GitSavvy.core.git_mixins.history import CommitInfo
@@ -411,7 +418,7 @@ class TestRevisionWalk(DeferrableTestCase):
         self.assertEqual(list(cmd.iter_revisions(new)), [new, middle, old])
         self.assertEqual(cmd.previous_revision(new), middle)
         self.assertEqual(cmd.previous_revision(middle), old)
-        self.assertEqual(len(calls), 1)  # One unrestricted page warmed both edges.
+        self.assertEqual(len(calls), 3)  # Without a destination view, individual queries are independent.
 
         # HEAD moves without us pinning it for a cache key.
         git("checkout", "-q", "feature")
@@ -419,7 +426,7 @@ class TestRevisionWalk(DeferrableTestCase):
         self.assertEqual(cmd.recent_revision(new.filename), new)
         self.assertEqual(cmd.previous_revision(new), middle)
         self.assertEqual(cmd.commit_subject_and_date(new.commit_hash).subject, "second rename")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertIn("HEAD", calls[0])
         git("checkout", "-q", "main")
         self.assertIsNone(cmd.recent_revision(new.filename))

@@ -10,6 +10,7 @@ import sublime
 from .exceptions import AbortedGitCall, GitSavvyError
 from .file_history import FileRevision
 from .git_future import AbortableFuture, run_as_abortable_future
+from .history_pages import HistoryPages
 from .runtime import enqueue_on_ui, ensure_on_ui
 from .types import FullPath, ShortHash
 
@@ -54,6 +55,7 @@ def inherit_navigation(origin: sublime.View | None, to: sublime.View, entry: str
             close_navigation(to)
             trail = source._members[to] = source._members[origin].derive(to, entry or _shown_commit(to))
             _by_view[to.id()] = source
+            source.pages.inherit(origin, to)
             source._save_anchor()
             source._save_branch()
             trail.save()
@@ -93,9 +95,11 @@ def anchor_on_branch(view: sublime.View, branch: str, entry: str) -> None:
 def close_navigation(view: sublime.View) -> None:
     if nav := _by_view.pop(view.id(), None):
         del nav._members[view]
+        nav.pages.release(view)
         if not nav._members:
             if nav._lookup:
                 nav._lookup.abort()
+            nav.pages.close()
 
 
 def reset_navigation(view: sublime.View) -> None:
@@ -129,6 +133,7 @@ def _shown_commit(view: sublime.View) -> str | None:
 
 class HistoryNavigation:
     def __init__(self, view: sublime.View) -> None:
+        self.pages: HistoryPages = HistoryPages()
         self._members = {view: HistoryTrail(view)}
         settings = view.settings()
         self.repo: str | None = settings.get("git_savvy.repo_path")

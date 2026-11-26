@@ -1,7 +1,11 @@
+from pathlib import Path
+import subprocess
+
 import sublime
 from unittesting import DeferrableTestCase
 
-from GitSavvy.core.git_mixins import history
+from GitSavvy.core.git_command import GitCommand
+from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 from GitSavvy.core.parse_diff import SplittedDiff
 import GitSavvy.core.interfaces.inline_diff as module
 from GitSavvy.tests.mockito import ANY, unstub, when, verify
@@ -141,43 +145,93 @@ class FakeView:
         return [self.content[region.a:region.b] for region in self.regions[key]]
 
 
-class TestInlineDiffRevisions(DeferrableTestCase):
-    def test_previous_from_worktree_reads_only_two_changes_per_step_across_rename(self):
-        self.addCleanup(unstub)
-        view = sublime.active_window().new_file()
+class TestInlineHistoryNavigation(GitRepoTestCase):
+    def test_opening_a_commit_hunk_and_stepping_back_share_one_history_walk(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self._temp_dir, startupinfo=startupinfo).decode().strip()
+
+        path = Path(self._temp_dir, "hunk.txt")
+        for version in ("first", "second", "third"):
+            path.write_text(version + "\n")
+            git("add", path.name)
+            git("commit", "-qm", version)
+        tip = git("rev-parse", "--short", "HEAD")
+        parent = git("rev-parse", "--short", "HEAD^")
+        self.window.run_command("gs_show_commit", {"commit_hash": tip})
+        patch = self.window.active_view()
+        self.addCleanup(patch.close)
+        hit = patch.find("+third", 0, sublime.LITERAL)
+        self.assertFalse(hit.empty())
+        patch.sel().clear()
+        patch.sel().add(hit)
+        logs = []
+        run_git = GitCommand.git
+
+        def counted(cmd, verb, *args, **kwargs):
+            if verb == "log":
+                logs.append((args, kwargs.get("just_the_proc")))
+            return run_git(cmd, verb, *args, **kwargs)
+
+        GitCommand.git = counted
+        self.addCleanup(delattr, GitCommand, "git")
+        self.window.run_command("gs_inline_diff")
+        view = self.window.active_view()
         self.addCleanup(view.close)
+        self.assertEqual(module.inline_revision(view.settings(), "target").commit_hash, tip)
+        view.run_command("gs_inline_diff_previous_commit")
+        self.assertEqual(module.inline_revision(view.settings(), "target").commit_hash, parent)
+        (args, streamed), = logs
+        self.assertTrue(streamed)
+        self.assertIn("--follow", args)
+
+    def test_two_steps_across_rename_share_one_history_walk(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self._temp_dir, startupinfo=startupinfo).decode().strip()
+
+        old = Path(self._temp_dir, "old.txt")
+        new = Path(self._temp_dir, "new.txt")
+        old.write_text("contents")
+        git("add", old.name)
+        git("commit", "-qm", "create file")
+        older = module.FileRevision(git("rev-parse", "--short", "HEAD"), str(old))
+        git("mv", old.name, new.name)
+        git("commit", "-qm", "rename file")
+        tip = module.FileRevision(git("rev-parse", "--short", "HEAD"), str(new))
+
+        view = self.window.new_file()
+        self.addCleanup(view.close)
+        self.addCleanup(unstub)
         when(module).capture_cur_position(view).thenReturn(None)
+        when(view).run_command("gs_inline_diff_refresh", ...)
         settings = view.settings()
-        tip = module.FileRevision("fade332", "/repo/inline-renamed.txt")
-        older = module.FileRevision("fade331", "/repo/inline-old.txt")
+        settings.set("git_savvy.repo_path", self._temp_dir)
         settings.set("git_savvy.file_path", tip.filename)
         cmd = module.gs_inline_diff_previous_commit(view)
-        for rev in (tip, older):
-            self.addCleanup(history.file_history.pop, rev, None)
-            self.addCleanup(history.commit_info_cache.pop, rev.commit_hash, None)
-        when(view).run_command("gs_inline_diff_refresh", ...)
-        when(cmd).to_full_path("inline-old.txt").thenReturn(older.filename)
-        log = ("log", "--topo-order", ANY, "-z", "-2")
-        follow = (None, "--follow", "--name-status", "--")
-        old_record = f"\x1e{older.commit_hash}\x1fdate\x1fcreate\0\nA\0inline-old.txt\0"
-        when(cmd).git(*log, "HEAD", *follow, tip.filename).thenReturn(
-            f"\x1e{tip.commit_hash}\x1fdate\x1frename\0\nR100\0inline-old.txt\0inline-renamed.txt\0" + old_record
-        )
-        when(cmd).git(*log, older.commit_hash, *follow, older.filename).thenReturn(old_record)
+        logs = []
+        run_git = GitCommand.git
 
+        def counted(cmd, verb, *args, **kwargs):
+            if verb == "log":
+                logs.append((args, kwargs.get("just_the_proc")))
+            return run_git(cmd, verb, *args, **kwargs)
+
+        GitCommand.git = counted
+        self.addCleanup(delattr, GitCommand, "git")
         cmd.run(None)
-
         self.assertEqual(module.inline_revision(settings, "target"), tip)
         self.assertEqual(module.inline_revision(settings, "base"), older)
-        verify(cmd, times=1).git(...)  # The HEAD walk also found the base.
 
         cmd.run(None)
-
         self.assertEqual(module.inline_revision(settings, "target"), older)
         self.assertIsNone(module.inline_revision(settings, "base"))
         self.assertEqual(settings.get("git_savvy.file_path"), tip.filename)
-        verify(cmd, times=2).git(...)
+        (args, streamed), = logs
+        self.assertTrue(streamed)
+        self.assertIn(git("rev-parse", "HEAD"), args)
+        self.assertIn("--follow", args)
 
+
+class TestInlineDiffRevisions(DeferrableTestCase):
     def test_historical_diff_reads_the_base_blob_under_its_own_name(self):
         self.addCleanup(unstub)
         view = sublime.active_window().new_file()

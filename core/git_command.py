@@ -665,6 +665,18 @@ class _GitCommand(SettingsMixin):
         # type: () -> Tuple[int, int, int]
         return git_binaries[self.git_binary_path]
 
+    def capture_git_context(self) -> GitContext:
+        """Freeze the command's origin before handing work to another thread."""
+        if isinstance(self, GitContext):
+            return self
+        view = self._current_view()
+        if view is not None:
+            return GitContext.for_view(view)
+        window = self._current_window()
+        if not window:
+            raise DetachedView("View already closed.")
+        return GitContext(window, None)
+
     def _current_window(self) -> sublime.Window | None:
         try:
             return self.window  # type: ignore[attr-defined]

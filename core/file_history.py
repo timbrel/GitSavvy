@@ -1,4 +1,4 @@
-"""File revisions and the immutable backward links learned from Git's log."""
+"""Records from Git's file log, following the path through renames."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,8 +21,8 @@ class FileHistoryEntry(NamedTuple):
     subject: str
     status: FileStatus | None
 
-    def remember_commit(self) -> ShortHash:
-        commit_info_cache[self.short_hash] = CommitHistoryInfo(self.subject, self.date)
+    def remember_commit(self, repo: FullPath) -> ShortHash:
+        commit_info_cache[repo, self.short_hash] = CommitHistoryInfo(self.subject, self.date)
         return self.short_hash
 
 
@@ -32,44 +32,29 @@ class FileRevision(NamedTuple):
     filename: FullPath
 
 
-class FileHistory(NamedTuple):
-    recent: FileRevision | None    # last change at or before the snapshot
-    previous: FileRevision | None  # last change strictly before it
-
-
 class CommitHistoryInfo(NamedTuple):
     subject: str
     date: str
 
 
-# Backward links have no branch ambiguity. Forward links belong to the
-# view that selected the tip, not to the file revision.
-file_history: dict[FileRevision, FileHistory] = Cache(maxsize=8192)
-commit_info_cache: dict[str, CommitHistoryInfo] = Cache(maxsize=8192)
+commit_info_cache: dict[tuple[FullPath, ShortHash], CommitHistoryInfo] = Cache(maxsize=8192)
 HISTORY_PAGE_SIZE = 200
 
 
 class FileHistoryPage:
-    """Publish immutable links as records arrive; the last record is still lookahead."""
+    """Accumulate changes in walk order, recording each path as it was at that commit."""
 
-    def __init__(self, filename: FullPath, to_full_path: Callable[[str], FullPath]) -> None:
+    def __init__(self, repo: FullPath, filename: FullPath, to_full_path: Callable[[str], FullPath]) -> None:
+        self.repo = repo
         self.filename = filename
         self.to_full_path = to_full_path
         self.revisions: list[FileRevision] = []
 
-    def append(self, entry: FileHistoryEntry, *, cache_previous: bool = True) -> None:
-        revision = FileRevision(entry.remember_commit(), self.filename)
-        if cache_previous and self.revisions:
-            newer = self.revisions[-1]
-            file_history[newer] = FileHistory(newer, revision)
+    def append(self, entry: FileHistoryEntry) -> None:
+        revision = FileRevision(entry.remember_commit(self.repo), self.filename)
         self.revisions.append(revision)
         if entry.status and entry.status.to_path is not None:
             self.filename = self.to_full_path(entry.status.from_path)
-
-    def mark_root(self) -> None:
-        if self.revisions:
-            root = self.revisions[-1]
-            file_history[root] = FileHistory(root, None)
 
 
 def same_hash(a: str, b: str) -> bool:
