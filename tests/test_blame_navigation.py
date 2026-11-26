@@ -5,7 +5,7 @@ import os
 import sublime
 from unittesting import DeferrableTestCase
 
-from GitSavvy.core.git_mixins.history import FileRevision
+from GitSavvy.core.file_history import FileRevision
 from GitSavvy.core.interfaces import blame
 from GitSavvy.tests.mockito import unstub, verify, when
 

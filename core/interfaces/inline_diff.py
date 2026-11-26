@@ -11,7 +11,7 @@ from . import util as interface_util
 from . import show_file_at_commit
 from .. import intra_line_colorizer
 from ..commands.navigate import GsNavigateBase
-from ..git_mixins.history import FileRevision
+from ..file_history import FileRevision
 from ..base_commands import GsTextCommand, GsWindowCommand
 from ..parse_diff import Hunk, SplittedDiff, UnsupportedCombinedDiff
 from ..runtime import enqueue_on_ui, enqueue_on_worker, on_worker

@@ -15,7 +15,8 @@ from . import show_file_at_commit as revision_nav
 from . import util as interface_util
 from ..commands.navigate import GsNavigateBase
 from ..fns import filter_
-from ..git_mixins.history import CommitInfo, FileRevision, LogEntry, is_dynamic_ref
+from ..file_history import FileRevision
+from ..git_mixins.history import CommitInfo, LogEntry, is_dynamic_ref
 from ..runtime import enqueue_on_ui, enqueue_on_worker, on_worker, run_as_text_command, throttled
 from ..ui_mixins.quick_panel import PanelCommandMixin, show_log_panel
 from ..types import CommitHash, FullHash, FullPath, LineNo, Row, ShortHash, ShortPath

@@ -23,7 +23,8 @@ from ..view import (
     apply_position, capture_cur_position, create_scratch_view, guess_syntax_for_file,
     replace_view_content, Position)
 from GitSavvy.core.git_command import GitCommand, GitContext, GitSavvyError
-from GitSavvy.core.git_mixins.history import CommitInfo, FileRevision
+from GitSavvy.core.file_history import FileRevision
+from GitSavvy.core.git_mixins.history import CommitInfo
 
 from ..commands.log import LogMixin
 

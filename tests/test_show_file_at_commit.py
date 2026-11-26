@@ -8,7 +8,7 @@ from unittesting import DeferrableTestCase
 
 from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.core.interfaces import show_file_at_commit as module
-from GitSavvy.core.git_mixins.history import FileRevision
+from GitSavvy.core.file_history import FileRevision
 from GitSavvy.core.view import Position
 
 

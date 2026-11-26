@@ -9,16 +9,8 @@ from unittesting import DeferrableTestCase
 from GitSavvy.tests.mockito import unstub, when, verify
 from GitSavvy.tests.parameterized import parameterized as p
 
-from GitSavvy.core.git_mixins.history import (
-    commit_info_cache,
-    CommitHistoryInfo,
-    FileRevision,
-    FileHistoryEntry,
-    FileStatus,
-    HistoryMixin,
-    parse_file_history_log,
-    parse_name_status_z
-)
+from GitSavvy.core.file_history import commit_info_cache, CommitHistoryInfo, FileRevision, FileHistoryEntry, FileStatus
+from GitSavvy.core.git_mixins.history import HistoryMixin, parse_file_history_log, parse_name_status_z
 
 
 RS = "\x1e"

@@ -8,7 +8,8 @@ import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core.interfaces import show_file_at_commit as module
-from GitSavvy.core.git_mixins.history import FileRevision, HistoryMixin
+from GitSavvy.core.file_history import FileRevision
+from GitSavvy.core.git_mixins.history import HistoryMixin
 from GitSavvy.tests.mockito import ANY, unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 

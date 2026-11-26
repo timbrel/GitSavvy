@@ -9,9 +9,9 @@ from textwrap import dedent
 from unittest import TestCase
 
 from GitSavvy.core.exceptions import AbortedGitCall, GitSavvyError
-from GitSavvy.core.file_history_stream import _entries, stream_file_history
+from GitSavvy.core.history_stream import _entries, stream_history
 from GitSavvy.core.git_command import GitCommand
-from GitSavvy.core.git_mixins.history import FileHistoryEntry, FileStatus
+from GitSavvy.core.file_history import FileHistoryEntry, FileStatus
 from GitSavvy.core.utils import abort_proc, STARTUPINFO
 
 
@@ -54,7 +54,7 @@ class TestStreamFileHistory(TestCase):
         self.procs = []
 
     def stream(self, filename="file", limit=3, got_proc=None):
-        stream = stream_file_history(self.cmd, "HEAD", str(self.root / filename), limit,
+        stream = stream_history(self.cmd, "HEAD", str(self.root / filename), limit,
                                      got_proc if got_proc is not None else self.procs.append)
         self.addCleanup(stream.close)
         return stream

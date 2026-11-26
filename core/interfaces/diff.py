@@ -63,7 +63,8 @@ from typing_extensions import TypeAlias
 from ..parse_diff import FileHeader, Hunk, HunkLine
 from ..text_helper import TextRange
 from ..types import ColNo, FullHash, LineNo, ShortPath
-from ..git_mixins.history import FileRevision, LogEntry
+from ..file_history import FileRevision
+from ..git_mixins.history import LogEntry
 from ..git_mixins.status import FileStatus
 T = TypeVar('T')
 Point = int
