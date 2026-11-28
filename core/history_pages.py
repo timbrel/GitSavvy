@@ -7,7 +7,7 @@ import re
 from subprocess import Popen
 from threading import Condition, Thread
 from time import monotonic
-from typing import Callable, TYPE_CHECKING
+from typing import Callable, TypedDict, TYPE_CHECKING
 from weakref import WeakSet
 
 import sublime
@@ -40,6 +40,27 @@ class HistoryPages:
         self.commits: WeakSet[CommitReader] = WeakSet()
 
 
+class FilePosition(TypedDict):
+    repo: FullPath
+    tip: CommitHash
+    filename: FullPath
+    replay: int
+    first: CommitHash
+    first_filename: FullPath
+
+
+class CommitPosition(TypedDict):
+    repo: FullPath
+    tip: str
+    skip: int
+    first: ShortHash
+
+
+class HistoryCheckpoint(TypedDict, total=False):
+    file: FilePosition
+    commits: CommitPosition
+
+
 class HistoryCursor:
     """Select a walk per participant: intersecting topological logs can disagree."""
 
@@ -47,6 +68,8 @@ class HistoryCursor:
         self.pages = pages
         self.file: FileReader | None = None
         self.commits: CommitReader | None = None
+        self._file_resume: FilePosition | None = None
+        self._commit_resume: CommitPosition | None = None
         self.closed = False
 
     def recent_revision(self, cmd: GitContext, start: FullPath | FileRevision) -> FileRevision | None:
@@ -76,6 +99,11 @@ class HistoryCursor:
 
     def _select_file(self, cmd: GitContext, start: FileRevision) -> FileReader:
         self._check_open()
+        if (position := self._file_resume) and position["repo"] == cmd.repo_path:
+            tip = FileRevision(position["tip"], position["filename"])
+            first = FileRevision(position["first"], position["first_filename"])
+            page = self._file_page(cmd, tip, position["replay"], first)
+            page.wait(self, lambda: page.covers(start))
         if self.file and self.file.cmd.repo_path == cmd.repo_path and self.file.usable and self.file.covers(start):
             return self.file
         return self._file_page(cmd, start, 0, start)
@@ -96,10 +124,15 @@ class HistoryCursor:
         with _changed:
             self._check_open()
             commit = ShortHash(start)
+            if ((position := self._commit_resume) and position["repo"] == cmd.repo_path
+                    and re.fullmatch(r"[0-9a-f]+", start)):
+                page = self._commit_page(cmd, position["tip"], position["skip"], position["first"])
+                page.wait(self, lambda: page.key(commit) is not None)
             selected = self.commits
             if (selected and selected.usable and selected.cmd.repo_path == cmd.repo_path
-                    and (commit == selected.last or commit in selected.previous)):
+                    and (selected_commit := selected.key(commit)) is not None):
                 reader = selected
+                commit = selected_commit
             else:
                 # Only immutable Git IDs, never a symbolic ref, identify an existing walk.
                 reader = self._commit_page(cmd, start, 0, None)
@@ -142,12 +175,44 @@ class HistoryCursor:
                 edges[older] = newer
             return None
 
+    def checkpoint(self) -> HistoryCheckpoint:
+        """Describe the selected pages, not their read-ahead buffers or visited edges."""
+        with _changed:
+            checkpoint: HistoryCheckpoint = {}
+            if (file := self.file) and file.usable:
+                checkpoint["file"] = FilePosition(
+                    repo=file.cmd.repo_path, tip=file.tip.commit_hash, filename=file.tip.filename,
+                    replay=file.replay, first=file.page_start.commit_hash, first_filename=file.page_start.filename,
+                )
+            elif self._file_resume:
+                checkpoint["file"] = self._file_resume.copy()
+            if (commits := self.commits) and commits.usable and commits.first:
+                checkpoint["commits"] = CommitPosition(
+                    repo=commits.cmd.repo_path, tip=commits.tip, skip=commits.skip, first=commits.first,
+                )
+            elif self._commit_resume:
+                checkpoint["commits"] = self._commit_resume.copy()
+            return checkpoint
+
+    def restore(self, checkpoint: HistoryCheckpoint) -> None:
+        """Restore only coordinates; open a reader when that kind of history is queried."""
+        with _changed:
+            self._check_open()
+            self._set_file(None)
+            self._set_commits(None)
+            if file := checkpoint.get("file"):
+                self._file_resume = file.copy()
+            if commits := checkpoint.get("commits"):
+                self._commit_resume = commits.copy()
+
     def fork(self) -> HistoryCursor:
         with _changed:
             cursor = HistoryCursor(self.pages)
             self._check_open()
             cursor._set_file(self.file)
             cursor._set_commits(self.commits)
+            cursor._file_resume = self._file_resume
+            cursor._commit_resume = self._commit_resume
             return cursor
 
     def close(self) -> None:
@@ -158,6 +223,7 @@ class HistoryCursor:
             _changed.notify_all()
 
     def _set_file(self, reader: FileReader | None) -> None:
+        self._file_resume = None
         previous, self.file = self.file, reader
         if reader:
             reader.owners.add(self)
@@ -165,6 +231,7 @@ class HistoryCursor:
             previous.release(self)
 
     def _set_commits(self, reader: CommitReader | None) -> None:
+        self._commit_resume = None
         previous, self.commits = self.commits, reader
         if reader:
             reader.owners.add(self)
@@ -309,14 +376,18 @@ class FileReader(Reader):
         self.previous: dict[FileRevision, FileRevision | None] = {}
 
     def covers(self, rev: FileRevision) -> bool:
-        return self.key(rev) == self.page_start or rev in self.previous or (
-            bool(self.page.revisions) and self.page.revisions[-1] == rev
+        key = self.key(rev)
+        return key == self.page_start or key in self.previous or (
+            bool(self.page.revisions) and self.page.revisions[-1] == key
         )
 
     def key(self, rev: FileRevision) -> FileRevision:
         if rev.filename == self.page_start.filename and same_hash(rev.commit_hash, self.page_start.commit_hash):
             return self.page_start
-        return rev
+        if rev in self.previous:
+            return rev
+        return next((entry for entry in self.page.revisions
+                     if entry.filename == rev.filename and same_hash(entry.commit_hash, rev.commit_hash)), rev)
 
     def recent(self, cursor: HistoryCursor, start: FullPath | FileRevision) -> FileRevision | None:
         if isinstance(start, FileRevision) and self.page_start != self.key(start):
@@ -359,6 +430,15 @@ class CommitReader(Reader):
         self.first: ShortHash | None = None
         self.last: ShortHash | None = None
         self.previous: dict[ShortHash, ShortHash | None] = {}
+
+    def key(self, commit: ShortHash) -> ShortHash | None:
+        if commit == self.last or commit in self.previous:
+            return commit
+        if re.fullmatch(r"[0-9a-f]{4,64}", commit):
+            if self.last and same_hash(self.last, commit):
+                return self.last
+            return next((oid for oid in self.previous if same_hash(oid, commit)), None)
+        return None
 
     def append(self, entry: FileHistoryEntry) -> None:
         commit = entry.remember_commit(self.cmd.repo_path)

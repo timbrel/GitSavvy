@@ -103,8 +103,8 @@ class TestHistoryNavigation(DeferrableTestCase):
         self.assertIsNone(original.branch)
 
 
-class TestMergeWalk(GitRepoTestCase):
-    def test_a_window_command_continues_the_same_log(self):
+class TestResumingAMergeWalk(GitRepoTestCase):
+    def test_a_window_command_and_a_restored_view_continue_the_same_log(self):
         def git(*args):
             return subprocess.check_output(
                 ["git", *args], cwd=self._temp_dir, startupinfo=startupinfo, text=True
@@ -115,7 +115,7 @@ class TestMergeWalk(GitRepoTestCase):
         git("switch", "-qc", "right", "HEAD~")
         git("commit", "-q", "--allow-empty", "-m", "right")
         git("merge", "-qm", "join", "left")
-        merge, first, sibling, _ = git("log", "--topo-order", "--format=%h").splitlines()
+        merge, first, sibling, root = git("log", "--topo-order", "--format=%h").splitlines()
 
         self.window.run_command("gs_show_commit", {"commit_hash": merge})
         patch = self.window.active_view()
@@ -135,6 +135,14 @@ class TestMergeWalk(GitRepoTestCase):
         diff = self.window.active_view()
         self.addCleanup(diff.close)
         self.assertEqual(diff.settings().get("git_savvy.diff_view.base_commit"), sibling)
+
+        # Drop all of this view's in-memory state before the first unvisited
+        # step. Starting at `first` would jump straight to `root`.
+        nav.close_navigation(patch)
+        patch.run_command("gs_show_commit_open_previous_commit")
+        self.assertEqual(patch.settings().get("git_savvy.show_commit_view.commit"), sibling)
+        patch.run_command("gs_show_commit_open_previous_commit")
+        self.assertEqual(patch.settings().get("git_savvy.show_commit_view.commit"), root)
 
 
 class TestInvestigationAcrossViews(GitRepoTestCase):

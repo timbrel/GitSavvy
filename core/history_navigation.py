@@ -2,8 +2,8 @@
 
 Related views share an entry commit, a branch and read-ahead. Each view selects
 its own walks: the previous entry in a topological log depends on its tip.
-View settings hold the entry, branch and retrace edges, never a reader or
-future. Pending opens own their reads until attached or abandoned.
+View settings hold the entry, branch, retrace edges and resume points, never a
+reader or future. Pending opens own their reads until attached or abandoned.
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ _COMMITS = "git_savvy.next_commits"
 _REVISIONS = "git_savvy.next_revisions"
 _FILE = "git_savvy.file_path"
 _SCOPE = "git_savvy.history.file_scope"
+_WALKS = "git_savvy.history.walks"
 _by_view: dict[sublime.ViewId, ViewHistory] = {}
 _opening: set[PendingOpen] = set()
 _lock = Lock()
@@ -47,6 +48,8 @@ def history_for(view: sublime.View) -> ViewHistory:
         settings.get("git_savvy.repo_path"), settings.get(BRANCH_ANCHOR) or _shown_commit(view), settings.get(_BRANCH)
     )
     cursor = HistoryCursor(investigation.pages)
+    if checkpoint := settings.get(_WALKS):
+        cursor.restore(checkpoint)
     restored = ViewHistory(view, investigation, cursor, HistoryTrail.restore(settings))
     history = _by_view.setdefault(key, restored)
     if history is not restored:
@@ -96,7 +99,7 @@ def close_navigation(view: sublime.View) -> None:
 def reset_navigation(view: sublime.View) -> None:
     close_navigation(view)
     settings = view.settings()
-    for key in (BRANCH_ANCHOR, _BRANCH, _COMMITS, _REVISIONS, _SCOPE):
+    for key in (BRANCH_ANCHOR, _BRANCH, _COMMITS, _REVISIONS, _SCOPE, _WALKS):
         settings.erase(key)
 
 
@@ -128,7 +131,7 @@ class ViewHistory:
         older = self.cursor.previous_commit(GitContext.for_view(self.view), commit)
         if older:
             self.trail.remember_commits(commit, {older: commit})
-            ensure_on_ui(self.save)
+        ensure_on_ui(self.save)
         return older
 
     def next_commit(self, commit: ShortHash) -> tuple[ShortHash | None, str | None]:
@@ -143,7 +146,9 @@ class ViewHistory:
         return edges.get(commit), error
 
     def recent_revision(self, path: FullPath) -> FileRevision | None:
-        return self.cursor.recent_revision(GitContext.for_view(self.view), path)
+        rev = self.cursor.recent_revision(GitContext.for_view(self.view), path)
+        ensure_on_ui(self.save)
+        return rev
 
     def previous_revision(self, rev: FileRevision, *, worktree_path: FullPath | None = None) -> FileRevision | None:
         path = worktree_path or self.view.settings().get(_FILE) or rev.filename
@@ -152,7 +157,7 @@ class ViewHistory:
         older = self.cursor.previous_revision(GitContext.for_view(self.view), rev)
         if older:
             self.trail.remember_revisions(path, rev, {older: rev})
-            ensure_on_ui(self.save)
+        ensure_on_ui(self.save)
         return older
 
     def next_revision(self, rev: FileRevision) -> NextRevision:
@@ -226,7 +231,9 @@ class ViewHistory:
 
     def save(self) -> None:
         if _by_view.get(self.view.id()) is self:
-            self.trail.save(self.view.settings())
+            settings = self.view.settings()
+            self.trail.save(settings)
+            _store(settings, _WALKS, self.cursor.checkpoint())
 
     def save_entry(self) -> None:
         if _by_view.get(self.view.id()) is self:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -96,9 +97,15 @@ class TestFileWalkAcrossPages(GitRepoTestCase):
         tip = cursor.recent_revision(cmd, str(new))
         git("checkout", "-q", "side")
         expected = [FileRevision(oid, str(new)) for oid in changes[:-1]] + [FileRevision(changes[-1], str(old))]
+        restored = pages.HistoryCursor(pages.HistoryPages())
+        self.addCleanup(restored.close)
+        restored.restore(json.loads(json.dumps(cursor_for(view).checkpoint())))
         self.assertEqual(tip, expected[0])
         for i, revision in enumerate(expected[1:], 1):
             self.assertEqual(cursor.previous_revision(cmd, expected[i - 1]), revision)
+            if i > 1:
+                self.assertEqual(restored.previous_revision(cmd, expected[i - 1]), revision)
+        self.assertIsNone(restored.previous_revision(cmd, expected[-1]))
         sibling = self.window.new_file()
         self.addCleanup(sibling.close)
         fresh = GitContext.for_view(sibling)
@@ -147,6 +154,63 @@ class TestHistoryPages(DeferrableTestCase):
         self.assertEqual(self.cursor.previous_commit(self.cmd, "abc2"), "abc1")
         self.assertIsNone(self.cursor.previous_commit(self.cmd, "abc1"))
         self.assertEqual(self.starts, [("abc3", None, 201)])
+
+    def test_commit_checkpoint_reopens_the_selected_page_from_the_pinned_tip(self):
+        self.addCleanup(setattr, pages, "HISTORY_PAGE_SIZE", pages.HISTORY_PAGE_SIZE)
+        pages.HISTORY_PAGE_SIZE = 2
+        commits = [f"abc{n}" for n in range(6, 0, -1)]
+
+        def stream(cmd, start, filename, limit, got_proc, *, skip=0):
+            self.starts.append((start, skip))
+            self.assertIn(start, ("HEAD", commits[0]), "an intersection became a new walk")
+            for oid in commits[skip:skip + limit]:
+                yield FileHistoryEntry(oid, "date", oid, None)
+
+        when(pages).stream_history(...).thenAnswer(stream)
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "HEAD"), commits[1])
+        resumed = self.restore_cursor(self.cursor)
+        self.assertEqual(resumed.previous_commit(self.cmd, commits[1] + "f" * 36), commits[2])
+        self.assertEqual(resumed.previous_commit(self.cmd, commits[2]), commits[3])
+        resumed = self.restore_cursor(resumed)
+        self.assertEqual(resumed.previous_commit(self.cmd, commits[3]), commits[4])
+        self.assertEqual(self.starts, [("HEAD", 0), (commits[0], 0), (commits[0], 2), (commits[0], 2)])
+
+    def test_file_checkpoint_replays_renames_with_the_continuation_path(self):
+        self.addCleanup(setattr, pages, "HISTORY_PAGE_SIZE", pages.HISTORY_PAGE_SIZE)
+        pages.HISTORY_PAGE_SIZE = 2
+        commits = [f"abc{n}" for n in range(6, 0, -1)]
+        rename = FileStatus("R100", os.path.basename(self.old), os.path.basename(self.path))
+        revisions = [FileRevision(oid, self.path if i == 0 else self.old) for i, oid in enumerate(commits)]
+
+        def entries(start):
+            self.assertEqual(start, commits[0], "did not replay --follow from the original tip")
+            for i, oid in enumerate(commits[:self.starts[-1][2]]):
+                yield FileHistoryEntry(oid, "date", oid, None if i else rename)
+
+        self.install(entries)
+        self.assertEqual(self.cursor.previous_revision(self.cmd, revisions[0]), revisions[1])
+        resumed = self.restore_cursor(self.cursor)
+        full = FileRevision(commits[1] + "f" * 36, self.old)
+        self.assertEqual(resumed.previous_revision(self.cmd, full), revisions[2])
+        self.assertEqual(resumed.previous_revision(self.cmd, revisions[2]), revisions[3])
+        resumed = self.restore_cursor(resumed)
+        self.assertEqual(resumed.previous_revision(self.cmd, revisions[3]), revisions[4])
+        self.assertEqual(self.starts, [(commits[0], self.path, n) for n in (3, 3, 5, 5)])
+
+    def restore_cursor(self, source):
+        checkpoint = json.loads(json.dumps(source.checkpoint()))
+        source.close()
+        restored = pages.HistoryCursor(pages.HistoryPages())
+        self.addCleanup(restored.close)
+        restored.restore(checkpoint)
+        # Preparing an open must also preserve a not-yet-demanded page.
+        fork = restored.fork()
+        self.addCleanup(fork.close)
+        restored.close()
+        self.assertIsNone(fork.file)
+        self.assertIsNone(fork.commits)
+        self.assertEqual(fork.checkpoint(), checkpoint)
+        return fork
 
     def test_previous_commit_does_not_cache_a_symbolic_start(self):
         def entries(start):
