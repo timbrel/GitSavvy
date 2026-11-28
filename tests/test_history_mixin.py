@@ -131,8 +131,8 @@ class TestDescribeGraphLine(DeferrableTestCase):
             f"{RS}{parent.commit_hash}{US}date{US}parent{NUL}"
             f"{RS}{root.commit_hash}{US}date{US}root{NUL}"
         )
-        self.assertEqual(test.previous_revision(tip), parent)
-        self.assertEqual(test.previous_revision(parent), root)
+        self.assertEqual(test.previous_change_before(tip), parent)
+        self.assertEqual(test.previous_change_before(parent), root)
         verify(test, times=2).git("log", ...)
 
     def test_next_commits_returns_right_to_left_chain_dict(self):
@@ -381,7 +381,7 @@ class TestRevisionWalk(DeferrableTestCase):
         # therefore returns tip, left in this range, but tip, right from HEAD.
         self.assertEqual(cmd._walk_revisions(tip.commit_hash, tip.filename, stop_at=stop),
                          [tip, FileRevision(left, str(path))])
-        self.assertEqual(cmd.previous_revision(tip), FileRevision(right, str(path)))
+        self.assertEqual(cmd.previous_change_before(tip), FileRevision(right, str(path)))
 
     def test_branch_renames_and_cache_reuse(self):
         # HEAD keeps the original name. Rename twice on another branch,
@@ -416,15 +416,15 @@ class TestRevisionWalk(DeferrableTestCase):
         self.assertEqual(cmd.commit_subject_and_date(middle.commit_hash).subject, "first rename")
         self.assertEqual(calls, [])
         self.assertEqual(list(cmd.iter_revisions(new)), [new, middle, old])
-        self.assertEqual(cmd.previous_revision(new), middle)
-        self.assertEqual(cmd.previous_revision(middle), old)
+        self.assertEqual(cmd.previous_change_before(new), middle)
+        self.assertEqual(cmd.previous_change_before(middle), old)
         self.assertEqual(len(calls), 3)  # Without a destination view, individual queries are independent.
 
         # HEAD moves without us pinning it for a cache key.
         git("checkout", "-q", "feature")
         calls.clear()
         self.assertEqual(cmd.recent_revision(new.filename), new)
-        self.assertEqual(cmd.previous_revision(new), middle)
+        self.assertEqual(cmd.previous_change_before(new), middle)
         self.assertEqual(cmd.commit_subject_and_date(new.commit_hash).subject, "second rename")
         self.assertEqual(len(calls), 2)
         self.assertIn("HEAD", calls[0])
@@ -433,9 +433,9 @@ class TestRevisionWalk(DeferrableTestCase):
 
         # At an untouched snapshot, 'recent' and 'previous' coincide.
         self.assertEqual(cmd.recent_revision(tip), new)
-        self.assertEqual(cmd.previous_revision(tip), new)
+        self.assertEqual(cmd.previous_change_before(tip), new)
         self.assertEqual(cmd.recent_revision(new), new)
-        self.assertIsNone(cmd.previous_revision(old))
+        self.assertIsNone(cmd.previous_change_before(old))
         self.assertEqual(cmd.next_revisions(unchanged, "feature")[unchanged], new)
         self.assertEqual(cmd.next_revisions(tip, "feature"), {})
 

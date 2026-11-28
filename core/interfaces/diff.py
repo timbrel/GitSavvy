@@ -64,7 +64,7 @@ from ..parse_diff import FileHeader, Hunk, HunkLine
 from ..text_helper import TextRange
 from ..types import ColNo, FullHash, LineNo, ShortPath
 from ..file_history import FileRevision
-from ..history_navigation import get_previous_commit, inherit_navigation, previous_revision_for_view
+from ..history_navigation import history_for, inherit_navigation
 from ..git_mixins.history import LogEntry
 from ..git_mixins.status import FileStatus
 T = TypeVar('T')
@@ -238,13 +238,13 @@ class gs_diff(GsWindowCommand):
                     file_path = historical_path if historical_path and file_path == self.file_path else (
                         self.check_path_from_head(file_path, target_commit)
                     )
-                    previous = previous_revision_for_view(
-                        self, active_view, FileRevision(target_commit, file_path), worktree_path=worktree_path
+                    previous = history_for(active_view).previous_revision(
+                        FileRevision(target_commit, file_path), worktree_path=worktree_path
                     )
                     base_commit = previous.commit_hash if previous else self.empty_tree_oid()
                     base_path = previous.filename if previous else None
                 else:
-                    base_commit = get_previous_commit(self, active_view, target_commit) or self.empty_tree_oid()
+                    base_commit = history_for(active_view).previous_commit(target_commit) or self.empty_tree_oid()
                 disable_stage = True
             if (historical_path or file_path) and (_cur_pos := capture_cur_position(active_view)):
                 rel_file_path = self.to_short_path(historical_path or file_path)

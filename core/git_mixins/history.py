@@ -10,7 +10,6 @@ from ..file_history import (
     HISTORY_PAGE_SIZE, FileHistoryEntry, FileHistoryPage, FileRevision, FileStatus,
     commit_info_cache, date_from_committer_date, same_hash
 )
-from ..history_reads import history_for
 from ..exceptions import AbortedGitCall, GitSavvyError
 from GitSavvy.core.dates import fuzzy
 from GitSavvy.core.fns import pairwise
@@ -664,8 +663,6 @@ class HistoryMixin(mixin_base):
 
     def previous_commit(self, current_commit: str) -> ShortHash | None:
         """Previous entry in the unfiltered, topologically ordered commit log."""
-        if cursor := history_for(self):
-            return cursor.previous_commit(self.capture_git_context(), current_commit)
         history = list(self._history_entries(current_commit, None, None, limit=2))
         return history[1].remember_commit(self.repo_path) if len(history) > 1 else None
 
@@ -674,10 +671,6 @@ class HistoryMixin(mixin_base):
 
     def iter_revisions(self, start: FullPath | FileRevision) -> Iterator[FileRevision]:
         """Yield changes newest first, following renames. A path starts at today's HEAD."""
-        if cursor := history_for(self):
-            yield from cursor.iter_revisions(self.capture_git_context(), start)
-            return
-
         tip = start if isinstance(start, FileRevision) else self.revision_at_head(start)
         offset = 0
         while True:
@@ -691,16 +684,12 @@ class HistoryMixin(mixin_base):
 
     def recent_revision(self, start: FullPath | FileRevision) -> FileRevision | None:
         """Latest change at or before a file revision, or from fresh HEAD for a worktree path."""
-        if cursor := history_for(self):
-            return cursor.recent_revision(self.capture_git_context(), start)
         tip, path = start if isinstance(start, FileRevision) else ("HEAD", start)
         page = self._walk_revisions(tip, path, limit=1)
         return page[0] if page else None
 
-    def previous_revision(self, rev: FileRevision) -> FileRevision | None:
+    def previous_change_before(self, rev: FileRevision) -> FileRevision | None:
         """Latest change strictly before rev, whether or not that commit changed the file."""
-        if cursor := history_for(self):
-            return cursor.previous_revision(self.capture_git_context(), rev)
         changes = self._walk_revisions(*rev, limit=2)
         return next((r for r in changes if not same_hash(r.commit_hash, rev.commit_hash)), None)
 
@@ -743,10 +732,11 @@ class HistoryMixin(mixin_base):
         """Newer changes on the selected branch, not necessarily on HEAD."""
         branch = self.get_branch_hint_for_commit(rev.commit_hash) if branch_hint is None else branch_hint
         tip = self.resolve(branch or "HEAD", on_error="suppress_panel")
+        return self.next_revisions_at_tip(rev, tip)
+
+    def next_revisions_at_tip(self, rev: FileRevision, tip: CommitHash) -> dict[FileRevision, FileRevision] | None:
         if same_hash(rev.commit_hash, tip):
             return {}
-        if (cursor := history_for(self)) and (edges := cursor.forward_edges(rev, tip)) is not None:
-            return edges
         tip_path = self.check_path_at_newer_commit(rev, tip)
         history = self._walk_revisions(tip, tip_path, stop_at=rev.commit_hash)
         if history and same_hash(history[-1].commit_hash, rev.commit_hash):

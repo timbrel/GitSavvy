@@ -12,11 +12,9 @@ from ..base_commands import GsTextCommand, GsWindowCommand
 from ..exceptions import AbortedGitCall
 from ..fns import chain, filter_
 from ..history_navigation import (
-    HistoryNavigation, HistoryTrail, NextRevision, branch_hint_is_gone, commit_is_not_on_branch_msg,
-    correlated_branch_is_gone_msg, fetch_next_on_branch, friendly_branch_hint,
-    navigation_for, previous_revision_for_view, trail_for,
+    NextRevision, PendingOpen, branch_hint_is_gone, commit_is_not_on_branch_msg,
+    correlated_branch_is_gone_msg, friendly_branch_hint, history_for,
 )
-from ..git_future import AbortableFuture, run_as_abortable_future
 from ..runtime import (
     enqueue_on_ui, enqueue_on_worker, on_worker,
     run_as_text_command, text_command, throttled
@@ -62,12 +60,6 @@ SHOW_COMMIT_TITLE = "FILE: {}, {}"
 views_with_reference_document: Set[sublime.View] = set()
 
 
-# One forward walk per file view. `N` can start it; `n` consumes it.
-ForwardEdges = Dict[FileRevision, FileRevision]
-WalkResult = Tuple[ForwardEdges, Optional[str]]
-forward_walks: dict[sublime.View, tuple[HistoryNavigation, AbortableFuture[WalkResult]]] = {}
-
-
 # Reapply the reference document as Sublime forgets these on reload.
 class RenewReferenceDocument(ViewEventListener):
     @classmethod
@@ -84,7 +76,6 @@ class RenewReferenceDocument(ViewEventListener):
 
     def on_close(self):
         views_with_reference_document.discard(self.view)
-        discard_forward_walk(self.view)
 
 
 def compute_identifier_for_view(view: sublime.View) -> Optional[Tuple]:
@@ -122,8 +113,8 @@ class gs_show_file_at_commit(GsWindowCommand):
 
         open_views = {compute_identifier_for_view(v) for v in window.views()}
         started = time.monotonic()
-        load = ViewPreparation(window, view, lambda cmd, origin: prepare_revision(
-            cmd, filepath, historical_filepath, commit_hash, position, fix_position, open_views, origin
+        load = ViewPreparation(window, view, lambda cmd, pending: prepare_revision(
+            cmd, pending, filepath, historical_filepath, commit_hash, position, fix_position, open_views
         ))
         from_patch = bool(view and view.settings().get("git_savvy.show_commit_view"))
         finish = partial(finish_open, load, lang, from_patch)
@@ -148,11 +139,9 @@ class Revision(NamedTuple):
 
 
 def prepare_revision(
-    cmd: GitContext, filepath: FullPath | None, historical_filepath: FullPath | None,
-    commit_hash: FullHash | ShortHash | None, position: Position | None, fix_position: bool, open_views: set,
-    origin: HistoryTrail | None
+    cmd: GitContext, pending: PendingOpen, filepath: FullPath | None, historical_filepath: FullPath | None,
+    commit_hash: FullHash | ShortHash | None, position: Position | None, fix_position: bool, open_views: set
 ) -> Revision | None:
-    changes = None
     if historical_filepath:
         if not commit_hash:
             raise ValueError("historical_filepath requires a commit_hash")
@@ -164,8 +153,7 @@ def prepare_revision(
             short_hash = cmd.to_short_hash(commit_hash)
             target = revision_for_worktree_path(cmd, short_hash, filepath)
         else:
-            changes = cmd.iter_revisions(filepath)
-            recent = next(changes, None)
+            recent = pending.recent_revision(filepath)
             if not recent:
                 return None
             target = recent
@@ -180,11 +168,7 @@ def prepare_revision(
 
     text = cmd.get_revision_content(target)
     # Wait for the reference revision, not for the rest of the page.
-    if changes is not None:
-        previous = next(changes, None)
-    else:
-        previous = origin.previous_revision(filepath, target) if origin and origin.repo == cmd.repo_path else None
-        previous = previous or cmd.previous_revision(target)
+    previous = pending.previous_revision(filepath, target)
     return Revision(filepath, target, position, text, previous)
 
 
@@ -230,8 +214,7 @@ def finish_open(
                     focus_view(existing)
                 if position:
                     run_as_text_command(apply_position, existing, *position)
-                if load.attach(existing, reused=True):
-                    discard_forward_walk(existing)
+                load.attach(existing, reused=True)
                 return existing
 
             if text is None:
@@ -240,10 +223,8 @@ def finish_open(
             configure_revision_view(cmd, view, file_path, target, syntax)
             display_revision(cmd, view, target, text, position)
             load.attach(view)
-            if previous:
-                trail_for(view).remember_revisions(file_path, target, {previous: target})
             if from_patch:
-                navigation_for(view).warm_branch(cmd.get_branch_hint_for_commit)
+                history_for(view).warm_branch()
             enqueue_on_worker(set_reference_to_previous, cmd, view, target, previous)
             return view
     except AbortedGitCall:
@@ -314,6 +295,7 @@ def current_revision(view: sublime.View) -> FileRevision:
 def refresh_view(view: sublime.View, target: FileRevision, position: Position | None = None) -> None:
     cmd = GitContext.for_view(view)
     text = cmd.get_revision_content(target)
+    history_for(view).cancel_forward()
     display_revision(cmd, view, target, text, position)
     enqueue_on_worker(update_reference_document, cmd, view, target)
 
@@ -322,7 +304,6 @@ def display_revision(
     cmd: GitContext, view: sublime.View, target: FileRevision, text: str, position: Position | None
 ) -> None:
     settings = view.settings()
-    discard_forward_walk(view)
     settings.set(HISTORICAL_FILEPATH, target.filename)
     settings.set("git_savvy.show_file_at_commit_view.commit", target.commit_hash)
     render(view, text, position)
@@ -396,7 +377,7 @@ def update_reference_document(cmd: GitCommand, view: sublime.View, target: FileR
     if not view.is_valid() or current_revision(view) != target:
         return
     try:
-        previous = previous_revision_for_view(cmd, view, target)
+        previous = history_for(view).previous_revision(target)
     except AbortedGitCall:
         return  # The view closed or requested another page.
     set_reference_to_previous(cmd, view, target, previous)
@@ -423,7 +404,7 @@ class gs_show_file_at_commit_open_previous_commit(GsTextCommand):
         view = self.view
 
         current = current_revision(view)
-        previous = previous_revision_for_view(self, view, current)
+        previous = history_for(view).previous_revision(current)
         if not previous:
             flash(view, "No older commit found.")
             return
@@ -437,26 +418,12 @@ class gs_show_file_at_commit_open_next_commit(GsTextCommand):
     def run(self, edit) -> None:
         view = self.view
         current = current_revision(view)
-        nav = navigation_for(view)
-        path = view.settings().get("git_savvy.file_path")
-        trail = trail_for(view)
-        if following := trail.next_revision(path, current):
-            self.navigate(current, NextRevision(following))
-            return
 
-        future = forward_walk(self, view, current)
+        def finish(result: NextRevision) -> None:
+            if view.is_valid() and current_revision(view) == current:
+                self.navigate(current, result)
 
-        def finish() -> None:
-            if forward_walks.get(view) != (nav, future):
-                return
-            del forward_walks[view]
-            if not view.is_valid() or navigation_for(view) is not nav or current_revision(view) != current:
-                return
-            edges, error = future.result()
-            trail.remember_revisions(path, current, edges)
-            self.navigate(current, NextRevision(edges.get(current), error))
-
-        future.add_done_callback(lambda _: enqueue_on_ui(finish))
+        history_for(view).request_next_revision(current, finish)
 
     def navigate(self, current: FileRevision, result: NextRevision) -> None:
         view = self.view
@@ -466,7 +433,7 @@ class gs_show_file_at_commit_open_next_commit(GsTextCommand):
 
         target = result.revision
         if not target:
-            branch_hint = navigation_for(view).branch
+            branch_hint = history_for(view).branch_name
             if branch_hint is not None:
                 flash(view, f"No newer commit found on {friendly_branch_hint(branch_hint)}.")
             else:
@@ -512,30 +479,13 @@ class gs_show_file_at_commit_open_next_change(GsTextCommand):
         with keep_info_popup_state(view):
             refresh_view(view, target, position)
 
+        history = history_for(view)
+
         def preload() -> None:
-            if (view.is_valid() and current_revision(view) == target
-                    and not trail_for(view).next_revision(view.settings().get("git_savvy.file_path"), target)):
-                forward_walk(self, view, target)
+            if view.is_valid() and current_revision(view) == target and history_for(view) is history:
+                history.request_next_revision(target)
 
         sublime.set_timeout(preload, 150)
-
-
-def forward_walk(
-    cmd: GitCommand, view: sublime.View, rev: FileRevision
-) -> AbortableFuture[tuple[ForwardEdges, str | None]]:
-    nav = navigation_for(view)
-    if pending := forward_walks.get(view):
-        if pending[0] is nav:
-            return pending[1]
-        discard_forward_walk(view)
-    future = run_as_abortable_future(fetch_next_on_branch, cmd, nav, rev.commit_hash, partial(cmd.next_revisions, rev))
-    forward_walks[view] = nav, future
-    return future
-
-
-def discard_forward_walk(view: sublime.View) -> None:
-    if future := forward_walks.pop(view, None):
-        future[1].abort()
 
 
 class gs_show_file_at_commit_open_previous_change(GsTextCommand):
@@ -666,7 +616,7 @@ class gs_show_file_at_commit_open_log(GsTextCommand):
         self.initial_position = capture_cur_position(self.view)
 
         try:
-            branch_hint = navigation_for(self.view).branch_for(shown_commit, self.get_branch_hint_for_commit)
+            branch_hint = history_for(self.view).branch_for(shown_commit)
         except ValueError:
             branch_hint = shown_commit
 

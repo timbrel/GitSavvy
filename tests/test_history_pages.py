@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import os
 import subprocess
 from pathlib import Path
@@ -10,13 +11,18 @@ import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core import history_pages as pages
-from GitSavvy.core.history_navigation import close_navigation, inherit_navigation
-from GitSavvy.core.history_reads import cursor_for
-from GitSavvy.core.view_open import ViewPreparation, open_view
+from GitSavvy.core.history_navigation import (
+    PendingOpen, close_navigation, history_for, inherit_navigation, reset_navigation
+)
+from GitSavvy.core.view_open import ViewPreparation
 from GitSavvy.core.git_command import GitContext
 from GitSavvy.core.file_history import FileHistoryEntry, FileRevision, FileStatus, commit_info_cache
 from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
+
+
+def cursor_for(view):
+    return history_for(view).cursor
 
 
 class TestShowCommitHistory(GitRepoTestCase):
@@ -56,7 +62,7 @@ class TestShowCommitHistory(GitRepoTestCase):
 
 
 class TestFileWalkAcrossPages(GitRepoTestCase):
-    def test_iterator_replays_renames_and_merge_siblings_from_its_original_head(self):
+    def test_file_walk_replays_renames_and_merge_siblings_from_its_original_head(self):
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=self._temp_dir, startupinfo=startupinfo).decode().strip()
 
@@ -86,15 +92,18 @@ class TestFileWalkAcrossPages(GitRepoTestCase):
         view = self.window.new_file()
         self.addCleanup(view.close)
         cmd = GitContext.for_view(view)
-        walk = cmd.iter_revisions(str(new))
-        tip = next(walk)
+        cursor = cursor_for(view)
+        tip = cursor.recent_revision(cmd, str(new))
         git("checkout", "-q", "side")
         expected = [FileRevision(oid, str(new)) for oid in changes[:-1]] + [FileRevision(changes[-1], str(old))]
-        self.assertEqual([tip, *walk], expected)
+        self.assertEqual(tip, expected[0])
+        for i, revision in enumerate(expected[1:], 1):
+            self.assertEqual(cursor.previous_revision(cmd, expected[i - 1]), revision)
         sibling = self.window.new_file()
         self.addCleanup(sibling.close)
         fresh = GitContext.for_view(sibling)
-        self.assertNotEqual(fresh.previous_revision(FileRevision(right, str(new))).commit_hash, left)
+        previous = cursor_for(sibling).previous_revision(fresh, FileRevision(right, str(new)))
+        self.assertNotEqual(previous.commit_hash, left)
 
 
 class TestHistoryPages(DeferrableTestCase):
@@ -113,6 +122,10 @@ class TestHistoryPages(DeferrableTestCase):
         self.addCleanup(self.gate.set)
         self.starts = []
 
+    @property
+    def cursor(self):
+        return cursor_for(self.view)
+
     def install(self, entries):
         def stream(cmd, start, filename, limit, got_proc):
             self.starts.append((start, filename, limit))
@@ -129,10 +142,10 @@ class TestHistoryPages(DeferrableTestCase):
             yield FileHistoryEntry("abc1", "date", "root", None)
 
         self.install(entries)
-        self.assertEqual(self.cmd.previous_commit("abc3"), "abc2")
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "abc3"), "abc2")
         self.gate.set()
-        self.assertEqual(self.cmd.previous_commit("abc2"), "abc1")
-        self.assertIsNone(self.cmd.previous_commit("abc1"))
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "abc2"), "abc1")
+        self.assertIsNone(self.cursor.previous_commit(self.cmd, "abc1"))
         self.assertEqual(self.starts, [("abc3", None, 201)])
 
     def test_previous_commit_does_not_cache_a_symbolic_start(self):
@@ -142,11 +155,11 @@ class TestHistoryPages(DeferrableTestCase):
             yield FileHistoryEntry(parent, "date", "parent", None)
 
         self.install(entries)
-        self.assertEqual(self.cmd.previous_commit("HEAD"), "abc1")
-        self.assertEqual(self.cmd.previous_commit("HEAD"), "abc2")
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "HEAD"), "abc1")
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "HEAD"), "abc2")
         self.assertEqual(self.starts, [("HEAD", None, 201)] * 2)
 
-    def test_iter_revisions_from_an_unchanged_snapshot_yields_before_the_second_record(self):
+    def test_recent_revision_at_an_unchanged_snapshot_returns_before_the_second_record(self):
         def entries(start):
             yield FileHistoryEntry("abc2", "date", "rename", FileStatus("R100", os.path.basename(self.old), "new"))
             if not self.gate.wait(3):
@@ -157,17 +170,14 @@ class TestHistoryPages(DeferrableTestCase):
         snapshot = FileRevision("abc3", self.path)
         rename = FileRevision("abc2", self.path)
         root = FileRevision("abc1", self.old)
-        changes = self.cmd.iter_revisions(snapshot)
-        self.assertEqual(self.starts, [])
-        self.assertEqual(next(changes), rename)
-        self.assertEqual(self.cmd.previous_revision(snapshot), rename)
-        self.assertEqual(self.cmd.recent_revision(rename), rename)
+        self.assertEqual(self.cursor.recent_revision(self.cmd, snapshot), rename)
+        self.assertEqual(self.cursor.previous_revision(self.cmd, snapshot), rename)
+        self.assertEqual(self.cursor.recent_revision(self.cmd, rename), rename)
         self.gate.set()
-        self.assertEqual(list(changes), [root])
-        self.assertEqual(self.cmd.previous_revision(rename), root)
+        self.assertEqual(self.cursor.previous_revision(self.cmd, rename), root)
         self.assertEqual(self.starts, [(snapshot.commit_hash, self.path, 201)])
 
-    def test_iterator_can_resume_after_another_query_used_the_view(self):
+    def test_fork_can_continue_its_read_after_the_origin_selects_another_page(self):
         def entries(start):
             yield FileHistoryEntry(start, "date", "tip", None)
             if start == "abc3":
@@ -178,11 +188,13 @@ class TestHistoryPages(DeferrableTestCase):
         self.install(entries)
         first = FileRevision("abc3", self.path)
         other = FileRevision("abc4", self.old)
-        walk = self.cmd.iter_revisions(first)
-        self.assertEqual(next(walk), first)
-        self.assertEqual(self.cmd.recent_revision(other), other)
+        self.assertEqual(self.cursor.recent_revision(self.cmd, first), first)
+        opening = self.cursor.fork()
+        self.addCleanup(opening.close)
+        self.assertEqual(self.cursor.recent_revision(self.cmd, other), other)
         self.gate.set()
-        self.assertEqual(list(walk), [FileRevision("abc1", self.path)])
+        self.assertEqual(opening.previous_revision(self.cmd, first), FileRevision("abc1", self.path))
+        self.assertEqual(len(self.starts), 2)
 
     def test_return_after_two_records_and_follow_the_same_page_through_a_rename(self):
         def entries(start):
@@ -196,10 +208,10 @@ class TestHistoryPages(DeferrableTestCase):
         tip = FileRevision("abc3" + "f" * 36, self.path)
         edit = FileRevision("abc2", self.old)
         root = FileRevision("abc1", self.old)
-        self.assertEqual(self.cmd.previous_revision(tip), edit)
+        self.assertEqual(self.cursor.previous_revision(self.cmd, tip), edit)
         self.gate.set()
-        self.assertEqual(self.cmd.previous_revision(edit), root)
-        self.assertIsNone(self.cmd.previous_revision(root))
+        self.assertEqual(self.cursor.previous_revision(self.cmd, edit), root)
+        self.assertIsNone(self.cursor.previous_revision(self.cmd, root))
         self.assertEqual(commit_info_cache[self.cmd.repo_path, "abc1"].subject, "root")
         self.assertEqual(self.starts, [(tip.commit_hash, self.path, 201)])
 
@@ -212,30 +224,33 @@ class TestHistoryPages(DeferrableTestCase):
                 raise AssertionError("next waited for EOF")
 
         self.install(entries)
-        cmd = self.cmd
+        destination = self.view.window().new_file()
+        self.addCleanup(destination.close)
+        destination.settings().set("git_savvy.repo_path", self.cmd.repo_path)
+        cmd = GitContext.for_view(destination)
         tip = FileRevision("abc3", self.path)
         edit = FileRevision("abc2", self.old)
         older = FileRevision("abc1", self.old)
 
-        def display(cmd):
-            self.assertEqual(cmd.previous_revision(tip), edit)
-            return self.view
-
-        open_view(self.view.window(), self.view, display)
-        self.assertEqual(self.cmd.previous_revision(edit), older)
+        with closing(PendingOpen(self.cmd)) as pending:
+            self.assertEqual(pending.previous_revision(self.path, tip), edit)
+            pending.attach(destination)
+        self.assertEqual(cursor_for(destination).previous_revision(cmd, edit), older)
         when(cmd).resolve("topic", on_error="suppress_panel").thenReturn("abc3" + "f" * 36)
         when(cmd).check_path_at_newer_commit(...).thenRaise(AssertionError("unexpected rename scan"))
         when(cmd)._walk_revisions(...).thenRaise(AssertionError("unexpected forward log"))
 
         def from_page(tip):
-            return cursor_for(self.view).forward_edges(older, tip)
+            return cursor_for(destination).forward_edges(older, tip)
 
-        self.assertEqual(cmd.next_revisions(older, "topic"), {older: edit, edit: tip})
+        when(GitContext).for_view(destination).thenReturn(cmd)
+        when(cmd).get_branch_hint_for_commit(older.commit_hash).thenReturn("topic")
+        self.assertEqual(history_for(destination).next_revision(older).revision, edit)
         verify(cmd, times=1).resolve(...)
         self.assertIsNone(from_page("abc4"))  # Branch advanced; this page is no longer enough.
-        self.assertIsNone(cursor_for(self.view).forward_edges(FileRevision("abc1", self.path), "abc3"))
-        self.assertIsNone(cursor_for(self.view).forward_edges(FileRevision("abc0", self.old), "abc3"))
-        close_navigation(self.view)
+        self.assertIsNone(cursor_for(destination).forward_edges(FileRevision("abc1", self.path), "abc3"))
+        self.assertIsNone(cursor_for(destination).forward_edges(FileRevision("abc0", self.old), "abc3"))
+        reset_navigation(destination)
         self.assertIsNone(from_page("abc3"))
 
     def test_lookahead_starts_next_page_but_does_not_become_a_root(self):
@@ -248,8 +263,9 @@ class TestHistoryPages(DeferrableTestCase):
 
         self.install(entries)
         revs = [FileRevision(f"abc{n}", self.path) for n in (4, 3, 2, 1)]
-        self.assertEqual(list(self.cmd.iter_revisions(revs[0])), revs)
-        self.assertIsNone(self.cmd.previous_revision(revs[-1]))
+        for newer, older in zip(revs, revs[1:]):
+            self.assertEqual(self.cursor.previous_revision(self.cmd, newer), older)
+        self.assertIsNone(self.cursor.previous_revision(self.cmd, revs[-1]))
         self.assertEqual(self.starts, [("abc4", self.path, 3), ("abc4", self.path, 5)])
 
     def test_failed_read_does_not_mark_a_root(self):
@@ -261,8 +277,8 @@ class TestHistoryPages(DeferrableTestCase):
         self.install(entries)
         tip = FileRevision("abc4", self.path)
         with self.assertRaisesRegex(ValueError, "truncated history"):
-            self.cmd.previous_revision(tip)
-        self.assertIsNone(self.cmd.previous_revision(tip))
+            self.cursor.previous_revision(self.cmd, tip)
+        self.assertIsNone(self.cursor.previous_revision(self.cmd, tip))
         self.assertEqual(len(self.starts), 2)
 
     def test_head_is_fresh_and_closing_a_view_discards_its_unread_tail(self):
@@ -273,13 +289,13 @@ class TestHistoryPages(DeferrableTestCase):
 
         self.install(entries)
         when(self.cmd).resolve("HEAD").thenReturn("abc4").thenReturn("abc5")
-        first = self.cmd.recent_revision(self.path)
+        first = self.cursor.recent_revision(self.cmd, self.path)
         self.assertEqual(first, FileRevision("abc4", self.path))
         close_navigation(self.view)
         self.gate.set()
-        second = self.cmd.recent_revision(self.path)
+        second = self.cursor.recent_revision(self.cmd, self.path)
         self.assertEqual(second, FileRevision("abc5", self.path))
-        self.assertEqual(self.cmd.previous_revision(second), FileRevision("abc1", self.path))
+        self.assertEqual(self.cursor.previous_revision(self.cmd, second), FileRevision("abc1", self.path))
         self.assertNotIn(first, cursor_for(self.view).file.previous)
         self.assertEqual(self.starts, [("abc4", self.path, 201), ("abc5", self.path, 201)])
 
@@ -300,10 +316,10 @@ class TestHistoryPages(DeferrableTestCase):
         self.install(entries)
         when(GitContext).resolve("HEAD").thenReturn("abc3")
 
-        def prepare(cmd, trail):
-            tip = cmd.recent_revision(self.path)
+        def prepare(cmd, pending):
+            tip = pending.recent_revision(self.path)
             close_navigation(self.view)  # The origin doesn't own the pending demand.
-            return cmd.previous_revision(tip)
+            return pending.previous_revision(self.path, tip)
 
         load = ViewPreparation(self.view.window(), self.view, prepare)
         yield load.future.done
@@ -312,14 +328,14 @@ class TestHistoryPages(DeferrableTestCase):
         with load.result():
             load.attach(destination)
         with ThreadPoolExecutor(1) as worker:
-            demanded = worker.submit(dest.previous_revision, edit)
+            demanded = worker.submit(cursor_for(destination).previous_revision, dest, edit)
             reader = cursor_for(destination).file
             yield lambda: reader.waiters > 0
             self.gate.set()
             yield demanded.done
             root = demanded.result()
         self.assertEqual(root, FileRevision("abc1", self.path))
-        self.assertIsNone(dest.previous_revision(root))
+        self.assertIsNone(cursor_for(destination).previous_revision(dest, root))
         self.assertEqual(self.starts, [("abc3", self.path, 201)])
 
     def test_close_wakes_pending_open_and_aborts_a_late_process(self):
@@ -338,7 +354,7 @@ class TestHistoryPages(DeferrableTestCase):
         when(pages).stream_history(...).thenAnswer(stream)
         when(pages).abort_proc(proc).thenAnswer(lambda _: aborted.set())
         when(GitContext).resolve("HEAD").thenReturn("abc4")
-        load = ViewPreparation(self.view.window(), self.view, lambda cmd, trail: cmd.recent_revision(self.path))
+        load = ViewPreparation(self.view.window(), self.view, lambda cmd, pending: pending.recent_revision(self.path))
         self.assertTrue(launching.wait(3))
         load.abort()
         load.abort()
@@ -362,6 +378,7 @@ class TestHistoryPages(DeferrableTestCase):
         joined = Event()
         tip = FileRevision("abc4", self.path)
         sibling = self.sibling()
+        cursor = cursor_for(sibling.view)
 
         def entries(start):
             launched.set()
@@ -372,7 +389,7 @@ class TestHistoryPages(DeferrableTestCase):
 
         self.install(entries)
         with ThreadPoolExecutor(2) as workers:
-            first = workers.submit(self.cmd.previous_revision, tip)
+            first = workers.submit(self.cursor.previous_revision, self.cmd, tip)
             yield launched.is_set
             cursor = cursor_for(sibling.view)
             select = cursor._set_file
@@ -382,7 +399,7 @@ class TestHistoryPages(DeferrableTestCase):
                 joined.set()
 
             when(cursor)._set_file(...).thenAnswer(join)
-            second = workers.submit(sibling.previous_revision, FileRevision("abc4" + "f" * 36, self.path))
+            second = workers.submit(cursor.previous_revision, sibling, FileRevision("abc4" + "f" * 36, self.path))
             yield joined.is_set
             close_navigation(self.view)
             yield first.done
@@ -395,6 +412,7 @@ class TestHistoryPages(DeferrableTestCase):
 
     def test_distinct_sibling_file_walks_keep_their_own_predecessors(self):
         sibling = self.sibling()
+        cursor = cursor_for(sibling.view)
         launched = Event()
 
         def entries(start):
@@ -408,39 +426,40 @@ class TestHistoryPages(DeferrableTestCase):
         self.install(entries)
         shared = FileRevision("ccc3", self.path)
         with ThreadPoolExecutor(1) as worker:
-            pending = worker.submit(self.cmd.previous_revision, FileRevision("aaa4", self.path))
+            pending = worker.submit(self.cursor.previous_revision, self.cmd, FileRevision("aaa4", self.path))
             yield launched.is_set
-            self.assertEqual(sibling.previous_revision(FileRevision("bbb4", self.path)), shared)
+            self.assertEqual(cursor.previous_revision(sibling, FileRevision("bbb4", self.path)), shared)
             self.gate.set()
             yield pending.done
             self.assertEqual(pending.result(), shared)
-        self.assertEqual(self.cmd.previous_revision(shared), FileRevision("aaa2", self.path))
-        self.assertEqual(sibling.previous_revision(shared), FileRevision("bbb2", self.path))
+        self.assertEqual(self.cursor.previous_revision(self.cmd, shared), FileRevision("aaa2", self.path))
+        self.assertEqual(cursor.previous_revision(sibling, shared), FileRevision("bbb2", self.path))
         self.assertEqual(len(self.starts), 2)
 
     def test_distinct_sibling_commit_walks_do_not_exchange_topological_neighbors(self):
         sibling = self.sibling()
+        cursor = cursor_for(sibling.view)
 
         def entries(start):
             for commit in (start, "ccc3", "aaa2" if start == "aaa4" else "bbb2"):
                 yield FileHistoryEntry(commit, "date", commit, None)
 
         self.install(entries)
-        self.assertEqual(self.cmd.previous_commit("aaa4"), "ccc3")
-        self.assertEqual(sibling.previous_commit("aaa4"), "ccc3")
-        self.assertEqual(sibling.previous_commit("bbb4"), "ccc3")
-        self.assertEqual(self.cmd.previous_commit("ccc3"), "aaa2")
-        self.assertEqual(sibling.previous_commit("ccc3"), "bbb2")
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "aaa4"), "ccc3")
+        self.assertEqual(cursor.previous_commit(sibling, "aaa4"), "ccc3")
+        self.assertEqual(cursor.previous_commit(sibling, "bbb4"), "ccc3")
+        self.assertEqual(self.cursor.previous_commit(self.cmd, "ccc3"), "aaa2")
+        self.assertEqual(cursor.previous_commit(sibling, "ccc3"), "bbb2")
         self.assertEqual(self.starts, [("aaa4", None, 201), ("bbb4", None, 201)])
 
         inherit_navigation(self.view, sibling.view, "ccc3")
-        self.assertEqual(sibling.previous_commit("ccc3"), "aaa2")
+        self.assertEqual(cursor_for(sibling.view).previous_commit(sibling, "ccc3"), "aaa2")
         self.assertEqual(len(self.starts), 2)
 
     def test_queued_history_lookup_does_not_start_after_view_closes(self):
         self.view.close()
         yield lambda: not self.view.is_valid()
         with self.assertRaises(pages.AbortedGitCall):
-            self.cmd.previous_revision(FileRevision("abc1", self.path))
+            self.cursor.previous_revision(self.cmd, FileRevision("abc1", self.path))
         with self.assertRaises(pages.AbortedGitCall):
-            self.cmd.recent_revision(self.path)
+            self.cursor.recent_revision(self.cmd, self.path)

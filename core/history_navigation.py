@@ -1,22 +1,25 @@
-"""The investigation shared by historical views, not their displayed positions."""
+"""Navigation for historical views.
+
+Related views share an entry commit, a branch and read-ahead. Each view selects
+its own walks: the previous entry in a topological log depends on its tip.
+View settings hold the entry, branch and retrace edges, never a reader or
+future. Pending opens own their reads until attached or abandoned.
+"""
 from __future__ import annotations
 
-from copy import copy
 import re
 from threading import Lock
-from typing import Callable, NamedTuple, TYPE_CHECKING, TypeVar
+from typing import Callable, Dict, NamedTuple, Optional, Tuple, TypeVar
 
 import sublime
 
 from .exceptions import AbortedGitCall, GitSavvyError
 from .file_history import FileRevision
+from .git_command import GitContext
 from .git_future import AbortableFuture, run_as_abortable_future
-from .history_pages import HistoryPages
+from .history_pages import HistoryCursor, HistoryPages
 from .runtime import enqueue_on_ui, ensure_on_ui
 from .types import FullPath, ShortHash
-
-if TYPE_CHECKING:
-    from .git_command import GitCommand
 
 
 BRANCH_ANCHOR = "git_savvy.history.branch_anchor"
@@ -25,104 +28,72 @@ _COMMITS = "git_savvy.next_commits"
 _REVISIONS = "git_savvy.next_revisions"
 _FILE = "git_savvy.file_path"
 _SCOPE = "git_savvy.history.file_scope"
+_by_view: dict[sublime.ViewId, ViewHistory] = {}
+_opening: set[PendingOpen] = set()
 _lock = Lock()
-_by_view: dict[sublime.ViewId, HistoryNavigation] = {}
 T = TypeVar("T")
+ForwardWalk = Tuple[Dict[FileRevision, FileRevision], Optional[str]]
 
 
-def navigation_for(view: sublime.View) -> HistoryNavigation:
+def history_for(view: sublime.View) -> ViewHistory:
     if not view.is_valid():
         raise AbortedGitCall("History view closed", show_panel=False)
-    view_id = view.id()
-    if nav := _by_view.get(view_id):
-        return nav
-    # Restoring settings may need the UI thread. Never hold the data lock
-    # across a Sublime API call (the UI may itself be navigating).
-    restored = HistoryNavigation(view)
-    nav = _by_view.setdefault(view_id, restored)
+    key = view.id()
+    if history := _by_view.get(key):
+        return history
+
+    settings = view.settings()
+    investigation = Investigation(
+        settings.get("git_savvy.repo_path"), settings.get(BRANCH_ANCHOR) or _shown_commit(view), settings.get(_BRANCH)
+    )
+    cursor = HistoryCursor(investigation.pages)
+    restored = ViewHistory(view, investigation, cursor, HistoryTrail.restore(settings))
+    history = _by_view.setdefault(key, restored)
+    if history is not restored:
+        cursor.close()
     if not view.is_valid():
         close_navigation(view)
         raise AbortedGitCall("History view closed", show_panel=False)
-    if nav is restored and nav.anchor is not None:
-        ensure_on_ui(nav._save_anchor)
-    return nav
+    if history is restored and investigation.anchor:
+        ensure_on_ui(history.save_entry)
+    return history
 
 
-def inherit_navigation(origin: sublime.View | None, to: sublime.View, entry: str | None = None) -> None:
-    """Join the origin's investigation, or keep the destination's own entry point."""
-    source = _source_navigation(origin)
-    if origin and source and source.repo == to.settings().get("git_savvy.repo_path"):
-        if origin != to:
-            source._adopt(source._members[origin], _shown_commit(origin), to, entry or _shown_commit(to))
-            source.pages.inherit(origin, to)
+def inherit_navigation(
+    origin: sublime.View | None, to: sublime.View, entry: str | None = None, *, branch: str | None = None
+) -> None:
+    """Open at entry, inheriting a historical origin unless an explicit branch overrides it."""
+    source = _historical_origin(origin, to.settings().get("git_savvy.repo_path"))
+    if source and source.view != to and (branch is None or source.branch_name == branch):
+        source.derive(to, entry)
     elif entry is not None:
-        navigation_for(to).enter_at(entry)
-
-
-class PendingNavigation:
-    """Retain the origin's investigation and route while its destination is being prepared."""
-
-    def __init__(self, origin: sublime.View | None) -> None:
-        self._source = source = _source_navigation(origin)
-        self.trail: HistoryTrail | None = None
-        self._position: str | None = None
-        if source and origin:
-            self.trail = source._members[origin].copy_for_open()
-            self._position = _shown_commit(origin)
-            source._pending += 1
-
-    def attach(self, view: sublime.View) -> bool:
-        source = self._source
-        if source and self.trail and source.repo == view.settings().get("git_savvy.repo_path"):
-            source._adopt(self.trail, self._position, view, _shown_commit(view))
-            return True
-        return False
-
-    def close(self) -> None:
-        if source := self._source:
-            self._source = None
-            source._pending -= 1
-            source._close_if_unused()
-
-
-def source_trail(view: sublime.View | None) -> HistoryTrail | None:
-    nav = _source_navigation(view)
-    return nav._members[view] if nav and view else None
-
-
-def _source_navigation(origin: sublime.View | None) -> HistoryNavigation | None:
-    if not origin or not origin.is_valid() or not origin.settings().get("git_savvy.repo_path"):
-        return None
-    if _entry_commit(origin) or origin.settings().has(_BRANCH):
-        nav = navigation_for(origin)
-        if nav.repo == origin.settings().get("git_savvy.repo_path"):
-            return nav
-    return None
+        if branch is not None:
+            anchor_on_branch(to, branch, entry)
+        else:
+            history_for(to).enter_at(entry)
 
 
 def anchor_on_branch(view: sublime.View, branch: str, entry: str) -> None:
-    """An explicit branch choice on a reused view must not redirect its siblings."""
-    nav = navigation_for(view)
-    if nav.branch == branch:
-        nav.enter_at(entry)
-        return
-    if nav._pending or len(nav._members) > 1 or nav.branch is not None or nav.anchor is not None:
-        reset_navigation(view)
-        view.settings().set(BRANCH_ANCHOR, entry)
-        nav = navigation_for(view)
-    nav.enter_at(entry)
-    nav._set_branch(branch)
+    history = history_for(view)
+    if history.branch_name != branch:
+        # Choosing a branch starts a new investigation in just this view. Keep
+        # a first worktree read when the view has not entered history yet.
+        investigation = history.investigation
+        if investigation.anchor is not None or investigation.branch is not None:
+            reset_navigation(view)
+            view.settings().set(BRANCH_ANCHOR, entry)
+            history = history_for(view)
+        history.investigation.branch = branch
+    history.enter_at(entry)
+    history.save_entry()
 
 
 def close_navigation(view: sublime.View) -> None:
-    if nav := _by_view.pop(view.id(), None):
-        del nav._members[view]
-        nav.pages.release(view)
-        nav._close_if_unused()
+    if history := _by_view.pop(view.id(), None):
+        history.close()
 
 
 def reset_navigation(view: sublime.View) -> None:
-    """Forget an external selection when its panel is repurposed, leaving children intact."""
     close_navigation(view)
     settings = view.settings()
     for key in (BRANCH_ANCHOR, _BRANCH, _COMMITS, _REVISIONS, _SCOPE):
@@ -130,144 +101,313 @@ def reset_navigation(view: sublime.View) -> None:
 
 
 def shutdown_navigation() -> None:
-    for nav in set(_by_view.values()):
-        for view in list(nav._members):
-            close_navigation(view)
+    for pending in list(_opening):
+        pending.close()
+    for history in list(_by_view.values()):
+        close_navigation(history.view)
 
 
-def _entry_commit(view: sublime.View) -> str | None:
-    settings = view.settings()
-    return settings.get(BRANCH_ANCHOR) or _shown_commit(view)
+class NextRevision(NamedTuple):
+    revision: FileRevision | None
+    error_message: str | None = None
 
 
-def _shown_commit(view: sublime.View) -> str | None:
-    settings = view.settings()
-    diff_target = settings.get("git_savvy.diff_view.target_commit")
-    return (settings.get("git_savvy.show_commit_view.commit")
-            or settings.get("git_savvy.show_file_at_commit_view.commit")
-            or settings.get("git_savvy.inline_diff_view.target_commit")
-            or settings.get("git_savvy.commit_hash")
-            or (diff_target if diff_target and re.fullmatch(r"[0-9a-f]{4,64}", diff_target) else None))
+class ViewHistory:
+    def __init__(
+        self, view: sublime.View, investigation: Investigation, cursor: HistoryCursor, trail: HistoryTrail
+    ) -> None:
+        self.view = view
+        self.investigation = investigation
+        self.cursor = cursor
+        self.trail = trail
+        self._forward: tuple[FileRevision, AbortableFuture[ForwardWalk]] | None = None
 
+    def previous_commit(self, commit: ShortHash) -> ShortHash | None:
+        if older := self.trail.previous_commit(commit):
+            return older
+        older = self.cursor.previous_commit(GitContext.for_view(self.view), commit)
+        if older:
+            self.trail.remember_commits(commit, {older: commit})
+            ensure_on_ui(self.save)
+        return older
 
-class HistoryNavigation:
-    def __init__(self, view: sublime.View) -> None:
-        self.pages: HistoryPages = HistoryPages()
-        self._pending = 0
-        self._members = {view: HistoryTrail(view)}
-        settings = view.settings()
-        self.repo: str | None = settings.get("git_savvy.repo_path")
-        self.anchor = _entry_commit(view)
-        self.branch: str | None = settings.get(_BRANCH)
-        self._lookup: AbortableFuture[str] | None = None
+    def next_commit(self, commit: ShortHash) -> tuple[ShortHash | None, str | None]:
+        if newer := self.trail.next_commit(commit):
+            return newer, None
+        cmd = GitContext.for_view(self.view)
+        commit = cmd.to_short_hash(commit)
+        edges, error = self._on_branch(cmd, commit, lambda branch: cmd.next_commits(commit, branch_hint=branch))
+        if edges:
+            self.trail.remember_commits(commit, edges)
+            ensure_on_ui(self.save)
+        return edges.get(commit), error
 
-    def _adopt(self, trail: HistoryTrail, position: str | None, to: sublime.View, entry: str | None) -> None:
-        if _by_view.get(to.id()) is not self:
-            close_navigation(to)
-        child = self._members[to] = trail.derive(to, entry, position)
-        _by_view[to.id()] = self
-        self._save_anchor()
-        self._save_branch()
-        child.save()
+    def recent_revision(self, path: FullPath) -> FileRevision | None:
+        return self.cursor.recent_revision(GitContext.for_view(self.view), path)
 
-    def _close_if_unused(self) -> None:
-        if not self._members and not self._pending:
-            if self._lookup:
-                self._lookup.abort()
-            self.pages.close()
+    def previous_revision(self, rev: FileRevision, *, worktree_path: FullPath | None = None) -> FileRevision | None:
+        path = worktree_path or self.view.settings().get(_FILE) or rev.filename
+        if older := self.trail.previous_revision(path, rev):
+            return older
+        older = self.cursor.previous_revision(GitContext.for_view(self.view), rev)
+        if older:
+            self.trail.remember_revisions(path, rev, {older: rev})
+            ensure_on_ui(self.save)
+        return older
+
+    def next_revision(self, rev: FileRevision) -> NextRevision:
+        path = self.view.settings().get(_FILE) or rev.filename
+        if newer := self.trail.next_revision(path, rev):
+            return NextRevision(newer)
+        edges, error = self._next_revisions(GitContext.for_view(self.view), rev)
+        return self._record_next(path, rev, edges, error)
+
+    def request_next_revision(self, rev: FileRevision, done: Callable[[NextRevision], None] | None = None) -> None:
+        """Preload a step, or deliver it on the UI thread if this request still owns it."""
+        path = self.view.settings().get(_FILE) or rev.filename
+        if newer := self.trail.next_revision(path, rev):
+            if done:
+                done(NextRevision(newer))
+            return
+        pending = self._forward
+        if not pending or pending[0] != rev:
+            self.cancel_forward()
+            cmd = GitContext.for_view(self.view)
+            pending = self._forward = rev, run_as_abortable_future(self._next_revisions, cmd, rev)
+        if done:
+            def finish() -> None:
+                if self._forward is pending and _by_view.get(self.view.id()) is self:
+                    self._forward = None
+                    done(self._record_next(path, rev, *pending[1].result()))
+            pending[1].add_done_callback(lambda _: enqueue_on_ui(finish))
+
+    def cancel_forward(self) -> None:
+        pending, self._forward = self._forward, None
+        if pending:
+            pending[1].abort()
+
+    @property
+    def branch_name(self) -> str | None:
+        return self.investigation.branch
 
     def enter_at(self, commit: str) -> None:
         with _lock:
-            if self.anchor is not None:
+            if self.investigation.anchor is not None:
                 return
-            self.anchor = commit
-        ensure_on_ui(self._save_anchor)
+            self.investigation.anchor = commit
+        ensure_on_ui(self.investigation.save_entry)
 
-    def _save_anchor(self) -> None:
-        for view in self._members:
-            if view.settings().get(BRANCH_ANCHOR) != self.anchor:
-                view.settings().set(BRANCH_ANCHOR, self.anchor)
+    def warm_branch(self) -> None:
+        if self.branch_name is None and self.investigation.anchor:
+            self.investigation.lookup(GitContext.for_view(self.view))
 
-    def warm_branch(self, choose: Callable[[str], str]) -> None:
+    def branch_for(self, commit: str) -> str:
+        self.enter_at(commit)
+        if self.branch_name is not None:
+            return self.branch_name
+        return self.investigation.resolve_branch(GitContext.for_view(self.view))
+
+    def other_branch_tip(self) -> str | None:
+        """Name the branch if stepping into the worktree would leave this history."""
+        branch = self.branch_name
+        if branch and branch != "HEAD":
+            cmd = GitContext.for_view(self.view)
+            if cmd.resolve(branch) != cmd.resolve("HEAD"):
+                return friendly_branch_hint(branch)
+        return None
+
+    def derive(self, view: sublime.View, entry: str | None) -> None:
+        _attach(view, self.investigation, self.trail, self.cursor, _shown_commit(self.view), entry)
+
+    def close(self) -> None:
+        self.cancel_forward()
+        self.cursor.close()
+        self.investigation.cancel_if_unused()
+
+    def save(self) -> None:
+        if _by_view.get(self.view.id()) is self:
+            self.trail.save(self.view.settings())
+
+    def save_entry(self) -> None:
+        if _by_view.get(self.view.id()) is self:
+            settings = self.view.settings()
+            if self.investigation.anchor is not None:
+                settings.set(BRANCH_ANCHOR, self.investigation.anchor)
+            else:
+                settings.erase(BRANCH_ANCHOR)
+            if self.branch_name is not None:
+                settings.set(_BRANCH, self.branch_name)
+            else:
+                settings.erase(_BRANCH)
+
+    def _next_revisions(self, cmd: GitContext, rev: FileRevision) -> ForwardWalk:
+        def read(branch: str) -> dict[FileRevision, FileRevision] | None:
+            tip = cmd.resolve(branch or "HEAD", on_error="suppress_panel")
+            edges = self.cursor.forward_edges(rev, tip)
+            return edges if edges is not None else cmd.next_revisions_at_tip(rev, tip)
+
+        return self._on_branch(cmd, rev.commit_hash, read)
+
+    def _record_next(
+        self, path: FullPath, rev: FileRevision, edges: dict[FileRevision, FileRevision], error: str | None
+    ) -> NextRevision:
+        if edges:
+            self.trail.remember_revisions(path, rev, edges)
+            ensure_on_ui(self.save)
+        return NextRevision(edges.get(rev), error)
+
+    def _on_branch(
+        self, cmd: GitContext, commit: str, fetch: Callable[[str], dict[T, T] | None]
+    ) -> tuple[dict[T, T], str | None]:
+        self.enter_at(commit)
+        try:
+            branch = self.investigation.resolve_branch(cmd)
+        except ValueError:
+            return {}, "Can't find a newer commit; it looks orphaned."
+        try:
+            edges = fetch(branch)
+        except GitSavvyError as e:
+            if branch and branch_hint_is_gone(branch, e):
+                return {}, correlated_branch_is_gone_msg(branch)
+            raise
+        if edges is None:
+            return {}, commit_is_not_on_branch_msg(commit, branch)
+        return edges, None
+
+
+class PendingOpen:
+    """A snapshot of the opening route, independent of subsequent activity in the origin."""
+
+    def __init__(self, cmd: GitContext) -> None:
+        self.cmd = cmd
+        origin = _historical_origin(cmd.view, cmd.repo_path)
+        self.inherited = origin is not None
+        self.position = _shown_commit(origin.view) if origin else None
+        self.investigation = origin.investigation if origin else Investigation(cmd.repo_path, None, None)
+        self.cursor = origin.cursor.fork() if origin else HistoryCursor(self.investigation.pages)
+        self.trail = origin.trail.copy() if origin else HistoryTrail()
+        _opening.add(self)
+
+    @property
+    def closed(self) -> bool:
+        return self.cursor.closed
+
+    def recent_revision(self, path: FullPath) -> FileRevision | None:
+        return self.cursor.recent_revision(self.cmd, path)
+
+    def previous_revision(self, path: FullPath, rev: FileRevision) -> FileRevision | None:
+        if older := self.trail.previous_revision(path, rev):
+            return older
+        older = self.cursor.previous_revision(self.cmd, rev)
+        if older:
+            self.trail.remember_revisions(path, rev, {older: rev})
+        return older
+
+    def attach(self, view: sublime.View, *, reused: bool = False) -> bool:
+        if self.closed:
+            raise AbortedGitCall("Opening already closed", show_panel=False)
+        if (reused and not self.inherited) or self.cmd.repo_path != view.settings().get("git_savvy.repo_path"):
+            return False
+        entry = _shown_commit(view)
+        if self.investigation.anchor is None:
+            self.investigation.anchor = entry
+        _attach(view, self.investigation, self.trail, self.cursor, self.position, entry)
+        return True
+
+    def close(self) -> None:
+        if self in _opening:
+            _opening.remove(self)
+            self.cursor.close()
+            self.investigation.cancel_if_unused()
+
+
+class Investigation:
+    def __init__(self, repo: str | None, anchor: str | None, branch: str | None) -> None:
+        self.repo = repo
+        self.anchor = anchor
+        self.branch = branch
+        self.pages = HistoryPages()
+        self._lookup: AbortableFuture[str] | None = None
+
+    def resolve_branch(self, cmd: GitContext) -> str:
+        if self.branch is None:
+            self.branch = self.lookup(cmd).result()
+        return self.branch
+
+    def lookup(self, cmd: GitContext) -> AbortableFuture[str]:
         with _lock:
-            if self.branch is not None or self._lookup or self.anchor is None:
-                return
-            lookup = self._lookup = run_as_abortable_future(choose, self.anchor)
+            if self._lookup:
+                return self._lookup
+            assert self.anchor is not None
+            lookup = self._lookup = run_as_abortable_future(cmd.get_branch_hint_for_commit, self.anchor)
 
         def finish() -> None:
             with _lock:
                 if self._lookup is not lookup:
                     return
                 self._lookup = None
-            if not lookup.exception() and self.branch is None:
-                self._set_branch(lookup.result())
+                if lookup.exception():
+                    return
+                self.branch = lookup.result()
+            self.save_entry()
 
         lookup.add_done_callback(lambda _: enqueue_on_ui(finish))
+        return lookup
 
-    def branch_for(self, commit: str, choose: Callable[[str], str]) -> str:
-        self.enter_at(commit)
-        with _lock:
-            if self.branch is not None:
-                return self.branch
-            lookup = self._lookup
-            assert self.anchor
-            anchor = self.anchor
-        branch = lookup.result() if lookup else choose(anchor)
-        self._set_branch(branch)
-        return branch
+    def save_entry(self) -> None:
+        for history in list(_by_view.values()):
+            if history.investigation is self:
+                history.save_entry()
 
-    def _set_branch(self, branch: str) -> None:
-        self.branch = branch
-        ensure_on_ui(self._save_branch)
-
-    def _save_branch(self) -> None:
-        for view in self._members:
-            if self.branch is None:
-                view.settings().erase(_BRANCH)
-            else:
-                view.settings().set(_BRANCH, self.branch)
-
-
-def trail_for(view: sublime.View) -> HistoryTrail:
-    if trail := navigation_for(view)._members.get(view):
-        return trail
-    raise AbortedGitCall("History view closed", show_panel=False)
+    def cancel_if_unused(self) -> None:
+        if self._lookup:
+            if any(history.investigation is self for history in list(_by_view.values())):
+                return
+            if not any(pending.investigation is self for pending in list(_opening)):
+                self._lookup.abort()
 
 
 class HistoryTrail:
-    """Retrace one view's walk. Two walks can meet at a merge and then diverge."""
-
-    def __init__(self, view: sublime.View) -> None:
-        self.view = view
-        settings = view.settings()
-        self.repo: str | None = settings.get("git_savvy.repo_path")
-        self._commits: dict[ShortHash, ShortHash] = settings.get(_COMMITS, {})
-        scope: FullPath | None = settings.get(_SCOPE, settings.get(_FILE))
+    def __init__(self) -> None:
+        self._commits: dict[ShortHash, ShortHash] = {}
         self._files: dict[FullPath, dict[FileRevision, FileRevision]] = {}
+
+    @classmethod
+    def restore(cls, settings: sublime.Settings) -> HistoryTrail:
+        trail = cls()
+        trail._commits = settings.get(_COMMITS, {})
+        scope: FullPath | None = settings.get(_SCOPE, settings.get(_FILE))
         if scope and (edges := settings.get(_REVISIONS)):
-            self._files[scope] = {FileRevision(*older): FileRevision(*newer) for older, newer in edges}
+            trail._files[scope] = {FileRevision(*a): FileRevision(*b) for a, b in edges}
+        return trail
 
-    def copy_for_open(self) -> HistoryTrail:
+    def save(self, settings: sublime.Settings) -> None:
+        path = settings.get(_FILE)
         with _lock:
-            trail = copy(self)
-            trail._commits = self._commits.copy()
-            trail._files = {path: edges.copy() for path, edges in self._files.items()}
-            return trail
+            commits = self._commits.copy()
+            revisions = [[list(a), list(b)] for a, b in self._files.get(path, {}).items()]
+        _store(settings, _COMMITS, commits)
+        _store(settings, _REVISIONS, revisions)
+        _store(settings, _SCOPE, path if revisions else None)
 
-    def derive(self, view: sublime.View, entry: str | None, position: str | None) -> HistoryTrail:
-        child = HistoryTrail(view)
-        same_position = entry is not None and entry == position
-        scope = view.settings().get(_FILE)
+    def copy(self) -> HistoryTrail:
+        child = HistoryTrail()
         with _lock:
-            child._commits = self._commits.copy() if (
-                same_position or entry in self._commits or entry in self._commits.values()
-            ) else {}
-            child._files.clear()
-            edges = self._files.get(scope, {})
-            if edges and (same_position or any(
+            child._commits = self._commits.copy()
+            child._files = {path: edges.copy() for path, edges in self._files.items()}
+        return child
+
+    def at_entry(self, path: FullPath | None, entry: str | None, position: str | None) -> HistoryTrail:
+        """Inherit known steps only on a connected route; file edges also need the same file scope."""
+        child = HistoryTrail()
+        same = entry is not None and entry == position
+        with _lock:
+            if same or entry in self._commits or entry in self._commits.values():
+                child._commits = self._commits.copy()
+            if path and (edges := self._files.get(path)) and (same or any(
                 entry in (a.commit_hash, b.commit_hash) for a, b in edges.items()
             )):
-                child._files[scope] = edges.copy()
+                child._files[path] = edges.copy()
         return child
 
     def next_commit(self, commit: ShortHash) -> ShortHash | None:
@@ -280,7 +420,6 @@ class HistoryTrail:
     def remember_commits(self, start: ShortHash, edges: dict[ShortHash, ShortHash]) -> None:
         with _lock:
             _extend_from(self._commits, start, edges)
-        ensure_on_ui(self.save)
 
     def next_revision(self, path: FullPath, rev: FileRevision) -> FileRevision | None:
         return self._files.get(path, {}).get(rev)
@@ -292,120 +431,55 @@ class HistoryTrail:
     def remember_revisions(self, path: FullPath, start: FileRevision, edges: dict[FileRevision, FileRevision]) -> None:
         with _lock:
             _extend_from(self._files.setdefault(path, {}), start, edges)
-        ensure_on_ui(self.save)
 
-    def save(self) -> None:
-        view = self.view
-        nav = _by_view.get(view.id())
-        if nav is None or nav._members.get(view) is not self:
-            return  # A deferred write from before close or re-anchoring.
-        settings = view.settings()
-        if self._commits:
-            settings.set(_COMMITS, self._commits.copy())
-        else:
-            settings.erase(_COMMITS)
-        path = settings.get(_FILE)
-        if edges := self._files.get(path, {}).copy():
-            settings.set(_SCOPE, path)
-            settings.set(_REVISIONS, [[list(a), list(b)] for a, b in edges.items()])
-        else:
-            settings.erase(_SCOPE)
-            settings.erase(_REVISIONS)
+
+def _attach(
+    view: sublime.View, investigation: Investigation, trail: HistoryTrail, cursor: HistoryCursor,
+    position: str | None, entry: str | None
+) -> None:
+    child = trail.at_entry(view.settings().get(_FILE), entry or _shown_commit(view), position)
+    previous = _by_view.get(view.id())
+    history = _by_view[view.id()] = ViewHistory(view, investigation, cursor.fork(), child)
+    if previous:
+        previous.close()
+    history.save_entry()
+    history.save()
+
+
+def _historical_origin(view: sublime.View | None, repo: str | None) -> ViewHistory | None:
+    if view and view.is_valid() and repo and view.settings().get("git_savvy.repo_path") == repo:
+        if _shown_commit(view) or view.settings().get(BRANCH_ANCHOR) or view.settings().has(_BRANCH):
+            history = history_for(view)
+            if history.investigation.repo == repo:
+                return history
+    return None
+
+
+def _shown_commit(view: sublime.View) -> str | None:
+    settings = view.settings()
+    diff_target = settings.get("git_savvy.diff_view.target_commit")
+    return (settings.get("git_savvy.show_commit_view.commit")
+            or settings.get("git_savvy.show_file_at_commit_view.commit")
+            or settings.get("git_savvy.inline_diff_view.target_commit")
+            or settings.get("git_savvy.commit_hash")
+            or (diff_target if diff_target and re.fullmatch(r"[0-9a-f]{4,64}", diff_target) else None))
+
+
+def _previous(edges: dict[T, T], value: T) -> T | None:
+    return next((older for older, newer in edges.items() if newer == value), None)
 
 
 def _extend_from(trail: dict[T, T], start: T, edges: dict[T, T]) -> None:
-    # A log/line jump within the same view can also start an unrelated route.
     if start not in trail and start not in trail.values():
         trail.clear()
     trail.update(edges)
 
 
-def _previous(edges: dict[T, T], rev: T) -> T | None:
-    return next((older for older, newer in edges.items() if newer == rev), None)
-
-
-class NextRevision(NamedTuple):
-    revision: FileRevision | None
-    error_message: str | None = None
-
-
-def previous_revision_for_view(
-    cmd: GitCommand, view: sublime.View, rev: FileRevision, *, worktree_path: FullPath | None = None
-) -> FileRevision | None:
-    trail = trail_for(view)
-    path = worktree_path or view.settings().get(_FILE)
-    if previous := trail.previous_revision(path, rev):
-        return previous
-    previous = cmd.previous_revision(rev)
-    if previous:
-        trail.remember_revisions(path, rev, {previous: rev})
-    return previous
-
-
-def get_next_revision(cmd: GitCommand, view: sublime.View, rev: FileRevision) -> NextRevision:
-    trail = trail_for(view)
-    path = view.settings().get(_FILE)
-    if following := trail.next_revision(path, rev):
-        return NextRevision(following)
-    edges, error = fetch_next_on_branch(
-        cmd, navigation_for(view), rev.commit_hash, lambda branch: cmd.next_revisions(rev, branch)
-    )
-    if edges:
-        trail.remember_revisions(path, rev, edges)
-    return NextRevision(edges.get(rev), error)
-
-
-def get_next_commit(
-    cmd: GitCommand,
-    view: sublime.View,
-    commit_hash: ShortHash
-) -> tuple[ShortHash | None, str | None]:
-    trail = trail_for(view)
-    if next_commit := trail.next_commit(commit_hash):
-        return next_commit, None
-    commit_hash = cmd.to_short_hash(commit_hash)
-    edges, error = fetch_next_on_branch(
-        cmd, navigation_for(view), commit_hash, lambda branch: cmd.next_commits(commit_hash, branch_hint=branch)
-    )
-    if edges:
-        trail.remember_commits(commit_hash, edges)
-    return edges.get(commit_hash), error
-
-
-def get_previous_commit(cmd: GitCommand, view: sublime.View, commit_hash: ShortHash) -> ShortHash | None:
-    trail = trail_for(view)
-    if older := trail.previous_commit(commit_hash):
-        return older
-    if older := cmd.previous_commit(commit_hash):
-        trail.remember_commits(commit_hash, {older: commit_hash})
-    return older
-
-
-def fetch_next_on_branch(
-    cmd: GitCommand, nav: HistoryNavigation, commit_hash: str, fetch: Callable[[str], dict[T, T] | None]
-) -> tuple[dict[T, T], str | None]:
-    try:
-        branch_hint = nav.branch_for(commit_hash, cmd.get_branch_hint_for_commit)
-    except ValueError:
-        return {}, "Can't find a newer commit; it looks orphaned."
-
-    try:
-        edges = fetch(branch_hint)
-    except GitSavvyError as e:
-        if branch_hint and branch_hint_is_gone(branch_hint, e):
-            return {}, correlated_branch_is_gone_msg(branch_hint)
-        raise
-    if edges is None:
-        return {}, commit_is_not_on_branch_msg(commit_hash, branch_hint)
-    return edges, None
-
-
-def at_other_branch_tip(cmd: GitCommand, view: sublime.View) -> str | None:
-    """If next would leave the selected history, name the tip where we stopped."""
-    hint = navigation_for(view).branch
-    if hint and hint != "HEAD" and cmd.resolve(hint) != cmd.resolve("HEAD"):
-        return friendly_branch_hint(hint)
-    return None
+def _store(settings: sublime.Settings, key: str, value) -> None:
+    if value:
+        settings.set(key, value)
+    else:
+        settings.erase(key)
 
 
 def friendly_branch_hint(branch_hint: str) -> str:

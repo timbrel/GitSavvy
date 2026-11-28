@@ -397,8 +397,7 @@ class gs_blame_open_log(GsTextCommand):
 
         if shown_commit:
             try:
-                nav = revision_nav.navigation_for(view)
-                branch_hint = nav.branch_for(shown_commit, self.get_branch_hint_for_commit)
+                branch_hint = revision_nav.history_for(view).branch_for(shown_commit)
             except ValueError:
                 branch_hint = shown_commit
         else:
@@ -898,9 +897,9 @@ def open_blame_neighbor(cmd: GsTextCommand, direction: Literal["older", "newer"]
     shown = shown_revision(cmd)
     if direction == "older":
         if shown:
-            neighbor = revision_nav.previous_revision_for_view(cmd, cmd.view, shown)
+            neighbor = revision_nav.history_for(cmd.view).previous_revision(shown)
         else:
-            neighbor = cmd.recent_revision(cmd.file_path)
+            neighbor = revision_nav.history_for(cmd.view).recent_revision(cmd.file_path)
             if neighbor:
                 revision_nav.anchor_on_branch(cmd.view, "HEAD", neighbor.commit_hash)
         if not neighbor:
@@ -913,11 +912,12 @@ def open_blame_neighbor(cmd: GsTextCommand, direction: Literal["older", "newer"]
         if not shown:
             cmd.window.status_message("Already showing the workdir state.")
             return
-        neighbor, error = revision_nav.get_next_revision(cmd, cmd.view, shown)
+        history = revision_nav.history_for(cmd.view)
+        neighbor, error = history.next_revision(shown)
         if error:
             cmd.window.status_message(error)
             return
-        if not neighbor and (branch := revision_nav.at_other_branch_tip(cmd, cmd.view)):
+        if not neighbor and (branch := history.other_branch_tip()):
             cmd.window.status_message(f"No newer commit found on {branch}.")
             return
         lineno = cmd.find_matching_lineno_between_files(
@@ -1008,7 +1008,7 @@ def focus_cursor_origin(cmd: GsTextCommand, *, before: bool) -> None:
     origin, lineno = cursor
     target = origin
     if before:
-        previous = cmd.previous_revision(origin)
+        previous = cmd.previous_change_before(origin)
         if not previous:
             cmd.window.status_message("Already on the oldest revision.")
             return
@@ -1019,7 +1019,7 @@ def focus_cursor_origin(cmd: GsTextCommand, *, before: bool) -> None:
     if shown == target:
         return
     view = cmd.view
-    revision_nav.navigation_for(view).enter_at(shown.commit_hash if shown else origin.commit_hash)
+    revision_nav.history_for(view).enter_at(shown.commit_hash if shown else origin.commit_hash)
     remember_blame_navigation(view, {
         "commit_hash": shown.commit_hash if shown else None,
         "historical_filepath": shown.filename if shown else None,

@@ -74,7 +74,8 @@ class TestBlameNavigation(DeferrableTestCase):
 
     def test_previous_shown_revision_uses_the_displayed_blob(self):
         cmd = blame.gs_blame_open_previous_commit(self.view)
-        when(cmd).previous_revision(self.shown).thenReturn(self.origin)
+        history = blame.revision_nav.history_for(self.view)
+        when(history.cursor).previous_revision(...).thenReturn(self.origin)
         patch = ("diff", "--no-color", "-U0", "abcdef2:old.py", "abcdef3:shown.py")
         when(cmd).git(*patch).thenReturn("@@ -4,0 +5,3 @@\n+a\n+b\n+c\n")
 
@@ -91,7 +92,7 @@ class TestBlameNavigation(DeferrableTestCase):
 
     def test_before_cursor_revision_uses_the_blamed_line_origin(self):
         cmd = blame.gs_blame_open_commit_before_cursor_commit(self.view)
-        when(cmd).previous_revision(self.origin).thenReturn(self.previous)
+        when(cmd).previous_change_before(self.origin).thenReturn(self.previous)
         when(cmd).reverse_find_matching_lineno_between_files(self.previous, self.origin, 3).thenReturn(2)
         when(cmd).check_path_at_older_commit(self.shown, self.origin.commit_hash).thenReturn(self.origin.filename)
 
@@ -106,7 +107,7 @@ class TestBlameNavigation(DeferrableTestCase):
     def test_previous_from_worktree_blame_starts_at_head_without_resolving_it(self):
         cmd = blame.gs_blame_open_previous_commit(self.view)
         blame.set_shown_revision(self.view, None)
-        when(cmd).recent_revision(self.worktree_path).thenReturn(self.shown)
+        when(blame.revision_nav.history_for(self.view)).recent_revision(self.worktree_path).thenReturn(self.shown)
         when(cmd).reverse_find_matching_lineno_between_files(self.shown, (None, self.worktree_path), 8).thenReturn(5)
         when(cmd).git(...).thenRaise(AssertionError("unexpected Git lookup"))
 
@@ -146,9 +147,10 @@ class TestBlameNavigation(DeferrableTestCase):
         cmd.window = self.view.window()
         branch = "refs/heads/topic"
         blame.revision_nav.anchor_on_branch(self.view, branch, self.shown.commit_hash)
-        when(cmd).next_revisions(self.shown, branch).thenReturn({})
-        when(cmd).resolve(branch).thenReturn("123")
-        when(cmd).resolve("HEAD").thenReturn("456")
+        when(blame.revision_nav.GitContext).resolve(branch, on_error="suppress_panel").thenReturn("123")
+        when(blame.revision_nav.GitContext).next_revisions_at_tip(self.shown, "123").thenReturn({})
+        when(blame.revision_nav.GitContext).resolve(branch).thenReturn("123")
+        when(blame.revision_nav.GitContext).resolve("HEAD").thenReturn("456")
 
         cmd.run(None)
 

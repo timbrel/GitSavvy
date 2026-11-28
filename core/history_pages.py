@@ -7,7 +7,7 @@ import re
 from subprocess import Popen
 from threading import Condition, Thread
 from time import monotonic
-from typing import Callable, Iterator, TYPE_CHECKING
+from typing import Callable, TYPE_CHECKING
 from weakref import WeakSet
 
 import sublime
@@ -33,37 +33,11 @@ _enabled = True
 
 
 class HistoryPages:
-    """The current walks of views participating in the same navigation."""
+    """The scope in which cursors may share an immutable walk."""
 
     def __init__(self) -> None:
-        self._views: dict[sublime.ViewId, HistoryCursor] = {}
-        self._cursors: WeakSet[HistoryCursor] = WeakSet()
-        self._closed = False
-
-    def cursor(self, view: sublime.View) -> HistoryCursor:
-        key = view.id()
-        with _changed:
-            if self._closed:
-                raise AbortedGitCall("History view closed", show_panel=False)
-            if key not in self._views:
-                self._views[key] = HistoryCursor(self)
-            return self._views[key]
-
-    def inherit(self, origin: sublime.View, destination: sublime.View) -> None:
-        self.cursor(destination).follow(self.cursor(origin))
-
-    def release(self, view: sublime.View) -> None:
-        key = view.id()
-        with _changed:
-            if cursor := self._views.pop(key, None):
-                cursor.close()
-
-    def close(self) -> None:
-        with _changed:
-            self._closed = True
-            for cursor in self._views.values():
-                cursor.close()
-            self._views.clear()
+        self.files: WeakSet[FileReader] = WeakSet()
+        self.commits: WeakSet[CommitReader] = WeakSet()
 
 
 class HistoryCursor:
@@ -71,52 +45,34 @@ class HistoryCursor:
 
     def __init__(self, pages: HistoryPages) -> None:
         self.pages = pages
-        pages._cursors.add(self)
         self.file: FileReader | None = None
         self.commits: CommitReader | None = None
         self.closed = False
 
-    def iter_revisions(self, cmd: GitContext, start: FullPath | FileRevision) -> Iterator[FileRevision]:
-        self._check_open()
-        # Only the query knows its tip; the first *matching file change* isn't
-        # necessarily HEAD or even an ancestor of all the remaining entries.
-        tip = start if isinstance(start, FileRevision) else FileRevision(cmd.resolve("HEAD"), start)
-        with _changed:
-            self._check_open()
-            reader = self._file_page(cmd, tip, 0, tip)
-            revision = reader.recent(self, start)
-        while revision is not None:
-            yield revision
-            with _changed:
-                self._check_open()
-                if reader.cancelled:
-                    # Another query selected a different walk while we were at yield.
-                    reader = self._file_page(cmd, tip, reader.replay, reader.page_start)
-                reader, revision = self._previous_file_entry(cmd, reader, revision)
-
     def recent_revision(self, cmd: GitContext, start: FullPath | FileRevision) -> FileRevision | None:
+        self._check_open()
         if isinstance(start, FileRevision):
             with _changed:
                 return self._select_file(cmd, start).recent(self, start)
-        return next(self.iter_revisions(cmd, start), None)
+
+        # Pin HEAD, not the first file change: at a merge the walk can
+        # still have siblings pending after emitting that change.
+        tip = FileRevision(cmd.resolve("HEAD"), start)
+        with _changed:
+            self._check_open()
+            return self._file_page(cmd, tip, 0, tip).recent(self, start)
 
     def previous_revision(self, cmd: GitContext, rev: FileRevision) -> FileRevision | None:
         with _changed:
             reader = self._select_file(cmd, rev)
-            return self._previous_file_entry(cmd, reader, rev)[1]
-
-    def _previous_file_entry(
-        self, cmd: GitContext, reader: FileReader, rev: FileRevision
-    ) -> tuple[FileReader, FileRevision | None]:
-        rev = reader.key(rev)
-        reader.wait(self, lambda: rev in reader.previous)
-        if rev not in reader.previous:
-            # Restart from the pinned tip, not the lookahead commit: merges can
-            # have pending siblings. Git --skip would skip processing renames.
-            offset = reader.replay + len(reader.page.revisions) - 1
-            reader = self._file_page(cmd, reader.tip, offset, rev)
+            rev = reader.key(rev)
             reader.wait(self, lambda: rev in reader.previous)
-        return reader, reader.previous[rev]
+            if rev not in reader.previous:
+                # Replay from the pinned tip; git --skip would skip processing renames.
+                offset = reader.replay + len(reader.page.revisions) - 1
+                reader = self._file_page(cmd, reader.tip, offset, rev)
+                reader.wait(self, lambda: rev in reader.previous)
+            return reader.previous[rev]
 
     def _select_file(self, cmd: GitContext, start: FileRevision) -> FileReader:
         self._check_open()
@@ -125,22 +81,22 @@ class HistoryCursor:
         return self._file_page(cmd, start, 0, start)
 
     def _file_page(self, cmd: GitContext, tip: FileRevision, offset: int, first: FileRevision) -> FileReader:
-        for sibling in self.pages._cursors:
-            page = sibling.file
-            if (page and page.usable and page.cmd.repo_path == cmd.repo_path and page.replay == offset
+        for page in self.pages.files:
+            if (page.usable and page.cmd.repo_path == cmd.repo_path and page.replay == offset
                     and page.tip.filename == tip.filename and same_hash(page.tip.commit_hash, tip.commit_hash)):
                 self._set_file(page)
                 return page
         page = FileReader(cmd, tip, offset, first)
         _launch(page)
+        self.pages.files.add(page)
         self._set_file(page)
         return page
 
     def previous_commit(self, cmd: GitContext, start: str) -> ShortHash | None:
         with _changed:
             self._check_open()
-            selected = self.commits
             commit = ShortHash(start)
+            selected = self.commits
             if (selected and selected.usable and selected.cmd.repo_path == cmd.repo_path
                     and (commit == selected.last or commit in selected.previous)):
                 reader = selected
@@ -160,15 +116,15 @@ class HistoryCursor:
     def _commit_page(
         self, cmd: GitContext, tip: str, skip: int, expected: ShortHash | None
     ) -> CommitReader:
-        for sibling in self.pages._cursors:
-            page = sibling.commits
-            if (page and page.usable and page.cmd.repo_path == cmd.repo_path
+        for page in self.pages.commits:
+            if (page.usable and page.cmd.repo_path == cmd.repo_path
                     and page.tip == tip and page.skip == skip
                     and (page.first is not None or re.fullmatch(r"[0-9a-f]+", tip))):
                 self._set_commits(page)
                 return page
         page = CommitReader(cmd, tip, skip, expected)
         _launch(page)
+        self.pages.commits.add(page)
         self._set_commits(page)
         return page
 
@@ -189,21 +145,16 @@ class HistoryCursor:
     def fork(self) -> HistoryCursor:
         with _changed:
             cursor = HistoryCursor(self.pages)
-            cursor.follow(self)
-            return cursor
-
-    def follow(self, source: HistoryCursor) -> None:
-        with _changed:
             self._check_open()
-            self._set_file(source.file)
-            self._set_commits(source.commits)
+            cursor._set_file(self.file)
+            cursor._set_commits(self.commits)
+            return cursor
 
     def close(self) -> None:
         with _changed:
             self.closed = True
             self._set_file(None)
             self._set_commits(None)
-            self.pages._cursors.discard(self)
             _changed.notify_all()
 
     def _set_file(self, reader: FileReader | None) -> None:

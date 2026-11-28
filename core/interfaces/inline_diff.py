@@ -1,7 +1,7 @@
 from __future__ import annotations
 from itertools import groupby, takewhile
 import os
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import sublime
 from sublime_plugin import EventListener
@@ -12,7 +12,6 @@ from .. import history_navigation as revision_nav
 from .. import intra_line_colorizer
 from ..commands.navigate import GsNavigateBase
 from ..git_command import GitContext
-from ..view_open import open_view
 from ..file_history import FileRevision
 from ..base_commands import GsTextCommand, GsWindowCommand
 from ..parse_diff import Hunk, SplittedDiff, UnsupportedCombinedDiff
@@ -362,19 +361,13 @@ class gs_inline_diff_open(GsWindowCommand):
             assert target_commit and target_path
             target = FileRevision(target_commit, target_path)
 
-            def display(cmd: GitContext) -> sublime.View:
-                trail = revision_nav.source_trail(origin)
-                previous = trail.previous_revision(file_path, target) if trail and trail.repo == repo_path else None
-                previous = previous or cmd.previous_revision(target)
-                view = self.open_view(
+            with closing(revision_nav.PendingOpen(GitContext(self.window, origin))) as pending:
+                previous = pending.previous_revision(file_path, target)
+                view, reused = self.open_view(
                     repo_path, file_path, syntax, cached, previous.commit_hash if previous else None,
                     target_commit, previous.filename if previous else None, target_path
                 )
-                if previous:
-                    revision_nav.trail_for(view).remember_revisions(file_path, target, {previous: target})
-                return view
-
-            view = open_view(self.window, origin, display)
+                pending.attach(view, reused=reused)
         else:
             if target_commit and not target_path:
                 target_path = self.check_path_from_head(file_path, target_commit)
@@ -384,9 +377,11 @@ class gs_inline_diff_open(GsWindowCommand):
                     base_path = self.check_path_at_older_commit(FileRevision(target_commit, target_path), base_commit)
                 else:
                     base_path = self.check_path_from_head(file_path, base_commit)
-            view = self.open_view(
+            view, _ = self.open_view(
                 repo_path, file_path, syntax, cached, base_commit, target_commit, base_path, target_path
             )
+            if target_commit:
+                revision_nav.inherit_navigation(origin, view, target_commit)
 
         view.run_command("gs_inline_diff_refresh", {"match_position": match_position, "sync": True})
 
@@ -394,7 +389,7 @@ class gs_inline_diff_open(GsWindowCommand):
         self, repo_path: str, file_path: FullPath, syntax: str, cached: bool,
         base_commit: CommitHash | None, target_commit: CommitHash | None, base_path: FullPath | None,
         target_path: FullPath | None
-    ) -> sublime.View:
+    ) -> tuple[sublime.View, bool]:
         active_view = self.window.active_view()
         this_id = (repo_path, file_path, base_commit, target_commit, base_path, target_path)
         for view in self.window.views():
@@ -406,27 +401,23 @@ class gs_inline_diff_open(GsWindowCommand):
                     focus_view(diff_view)
                 if active_view:
                     place_view(self.window, diff_view, after=active_view)
-                break
+                return diff_view, True
 
-        else:
-            _title = INLINE_DIFF_CACHED_TITLE if cached else INLINE_DIFF_TITLE
-            title = _title.format(os.path.basename(file_path))
-            diff_view = create_scratch_view(self.window, "inline_diff", {
-                "title": title,
-                "syntax": syntax,
-                "git_savvy.repo_path": repo_path,
-                "git_savvy.file_path": file_path,
-                "git_savvy.inline_diff_view.in_cached_mode": cached,
-                "git_savvy.inline_diff_view.base_commit": base_commit,
-                "git_savvy.inline_diff_view.target_commit": target_commit,
-                "git_savvy.inline_diff_view.base_path": base_path,
-                "git_savvy.inline_diff_view.target_path": target_path,
-            })
-            interface_util.handle_vintageous(diff_view)
-
-        if target_commit:
-            revision_nav.inherit_navigation(active_view, diff_view, target_commit)
-        return diff_view
+        _title = INLINE_DIFF_CACHED_TITLE if cached else INLINE_DIFF_TITLE
+        title = _title.format(os.path.basename(file_path))
+        diff_view = create_scratch_view(self.window, "inline_diff", {
+            "title": title,
+            "syntax": syntax,
+            "git_savvy.repo_path": repo_path,
+            "git_savvy.file_path": file_path,
+            "git_savvy.inline_diff_view.in_cached_mode": cached,
+            "git_savvy.inline_diff_view.base_commit": base_commit,
+            "git_savvy.inline_diff_view.target_commit": target_commit,
+            "git_savvy.inline_diff_view.base_path": base_path,
+            "git_savvy.inline_diff_view.target_path": target_path,
+        })
+        interface_util.handle_vintageous(diff_view)
+        return diff_view, False
 
 
 class gs_inline_diff_refresh(GsTextCommand):
@@ -1071,7 +1062,7 @@ class gs_inline_diff_previous_commit(GsTextCommand):
         settings = view.settings()
         file_path: FullPath = settings.get("git_savvy.file_path")
         if is_interactive_diff(view):
-            target = self.recent_revision(file_path)
+            target = revision_nav.history_for(view).recent_revision(file_path)
             if not target:
                 flash(view, "No historical version of that file found.")
                 return
@@ -1082,7 +1073,7 @@ class gs_inline_diff_previous_commit(GsTextCommand):
                 flash(view, "Already on the initial revision.")
                 return
 
-        previous = revision_nav.previous_revision_for_view(self, view, target)
+        previous = revision_nav.history_for(view).previous_revision(target)
         set_inline_revisions(settings, previous, target)
 
         pos = capture_cur_position(view)
@@ -1110,13 +1101,14 @@ class gs_inline_diff_next_commit(GsTextCommand):
             flash(view, "Already on the working dir version.")
             return
 
-        result = revision_nav.get_next_revision(self, view, current)
+        history = revision_nav.history_for(view)
+        result = history.next_revision(current)
         if result.error_message:
             flash(view, result.error_message)
             return
 
         target = result.revision
-        if not target and (branch := revision_nav.at_other_branch_tip(self, view)):
+        if not target and (branch := history.other_branch_tip()):
             flash(view, f"No newer commit found on {branch}.")
             return
         set_inline_revisions(settings, current if target else None, target)

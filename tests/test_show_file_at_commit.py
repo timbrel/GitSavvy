@@ -179,9 +179,10 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
             "Could not pin branch tip", cmd=["git", "rev-parse", "--verify", "--short", branch],
             stderr="fatal: Needed a single revision", show_panel=False
         )
-        when(self.cmd).next_revisions(self.target, branch).thenRaise(error)
+        history = nav.history_for(self.view)
+        when(self.cmd).resolve(branch, on_error="suppress_panel").thenRaise(error)
 
-        result = nav.get_next_revision(self.cmd, self.view, self.target)
+        result = history.next_revision(self.target)
 
         self.assertEqual(result, module.NextRevision(None, "The correlated branch removed is gone."))
 
@@ -190,22 +191,40 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         newer = FileRevision("newer", self.target.filename)
         branch = "refs/heads/pr"
         when(self.cmd).get_branch_hint_for_commit("opening-commit").thenReturn(branch)
-        when(self.cmd).next_revisions(self.target, branch).thenReturn({self.target: newer})
+        history = nav.history_for(self.view)
+        when(self.cmd).resolve(branch, on_error="suppress_panel").thenReturn(newer.commit_hash)
+        when(self.cmd).next_revisions_at_tip(self.target, newer.commit_hash).thenReturn({self.target: newer})
         cmd = module.gs_show_file_at_commit_open_next_commit(self.view)
-        when(cmd).navigate(self.target, module.NextRevision(newer))
+        navigations = []
+        when(cmd).navigate(...).thenAnswer(lambda *args: navigations.append(args))
 
-        nav.navigation_for(self.view).warm_branch(self.cmd.get_branch_hint_for_commit)
-        module.forward_walk(self.cmd, self.view, self.target)
+        history.warm_branch()
+        history.request_next_revision(self.target)
         cmd.run(None)
-        yield lambda: nav.trail_for(self.view).next_revision("/repo/current.py", self.target) == newer
+        yield lambda: navigations
+
+        self.assertEqual(navigations, [(self.target, module.NextRevision(newer))])
 
         verify(self.cmd, times=1).get_branch_hint_for_commit(...)
-        verify(self.cmd, times=1).next_revisions(...)
-        verify(cmd).navigate(self.target, module.NextRevision(newer))
+        verify(self.cmd, times=1).next_revisions_at_tip(...)
+
+    def test_delayed_next_does_not_navigate_a_different_displayed_revision(self) -> None:
+        callbacks = []
+        history = nav.history_for(self.view)
+        when(history).request_next_revision(...).thenAnswer(lambda rev, done: callbacks.append(done))
+        cmd = module.gs_show_file_at_commit_open_next_commit(self.view)
+        when(cmd).navigate(...)
+
+        cmd.run(None)
+        self.view.settings().set(module.HISTORICAL_FILEPATH, "/repo/another.py")
+        finish, = callbacks
+        finish(module.NextRevision(FileRevision("newer", self.target.filename)))
+
+        verify(cmd, times=0).navigate(...)
 
     def test_reference_document_loads_previous_historical_path(self) -> None:
         older = FileRevision("older", "/repo/old.py")
-        when(self.cmd).previous_revision(self.target).thenReturn(older)
+        when(nav.history_for(self.view)).previous_revision(self.target).thenReturn(older)
         when(self.cmd).get_file_content_at_commit(
             "/repo/old.py", "older"
         ).thenReturn("previous content")
@@ -217,7 +236,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         self.assertIn(self.view, module.views_with_reference_document)
 
     def test_initial_revision_uses_empty_reference_document(self) -> None:
-        when(self.cmd).previous_revision(self.target).thenReturn(None)
+        when(nav.history_for(self.view)).previous_revision(self.target).thenReturn(None)
         when(self.view).set_reference_document("")
 
         module.update_reference_document(self.cmd, self.view, self.target)

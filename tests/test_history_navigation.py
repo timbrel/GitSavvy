@@ -6,7 +6,6 @@ from unittesting import DeferrableTestCase
 
 from GitSavvy.core import history_navigation as nav
 from GitSavvy.core.file_history import FileRevision
-from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 
 
@@ -26,7 +25,7 @@ class TestHistoryNavigation(DeferrableTestCase):
         other = self.view("/repo/copy")
         same = self.view("/repo/new")
         nav.inherit_navigation(None, source, "C")
-        walk = nav.trail_for(source)
+        walk = nav.history_for(source).trail
         old, new = FileRevision("A", "/repo/old"), FileRevision("C", "/repo/new")
         walk.remember_commits("C", {"B": "C"})
         walk.remember_revisions("/repo/new", new, {old: new})
@@ -34,52 +33,45 @@ class TestHistoryNavigation(DeferrableTestCase):
 
         nav.inherit_navigation(source, other, "B")
         nav.inherit_navigation(source, same, "C")
-        self.assertEqual(nav.trail_for(other).next_commit("B"), "C")
-        self.assertIsNone(nav.trail_for(other).next_revision("/repo/copy", old))
-        self.assertEqual(nav.trail_for(same).next_revision("/repo/new", old), new)
+        self.assertEqual(nav.history_for(other).trail.next_commit("B"), "C")
+        self.assertIsNone(nav.history_for(other).trail.next_revision("/repo/copy", old))
+        self.assertEqual(nav.history_for(same).trail.next_revision("/repo/new", old), new)
         self.assertFalse(same.settings().has("git_savvy.line_change_navigation"))
 
         # Restore just the destination, using its settings without a source view.
         nav.close_navigation(same)
-        restored = nav.navigation_for(same)
-        self.assertIsNot(nav.trail_for(same), walk)
+        restored = nav.history_for(same).investigation
+        self.assertIsNot(nav.history_for(same).trail, walk)
         self.assertEqual(restored.anchor, "C")
-        self.assertEqual(nav.trail_for(same).previous_commit("C"), "B")
-        self.assertEqual(nav.trail_for(same).previous_revision("/repo/new", new), old)
+        self.assertEqual(nav.history_for(same).trail.previous_commit("C"), "B")
+        self.assertEqual(nav.history_for(same).trail.previous_revision("/repo/new", new), old)
 
     def test_explicit_branch_reanchors_only_one_view(self):
         source, sibling = self.view(None), self.view(None)
         nav.anchor_on_branch(source, "topic", "C")
-        walk = nav.navigation_for(source)
-        nav.trail_for(source).remember_commits("C", {"B": "C"})
-        self.addCleanup(unstub)
-        when(walk.pages).inherit(source, sibling)
-        when(walk.pages).release(...)
-        when(walk.pages).close()
+        walk = nav.history_for(source).investigation
+        nav.history_for(source).trail.remember_commits("C", {"B": "C"})
         nav.inherit_navigation(source, sibling, "B")
-        verify(walk.pages).inherit(source, sibling)
+        self.assertIs(nav.history_for(sibling).investigation, walk)
 
         nav.anchor_on_branch(source, "main", "B")
-        self.assertEqual(nav.navigation_for(source).anchor, "B")
-        self.assertIsNone(nav.trail_for(source).next_commit("B"))
-        self.assertEqual(nav.navigation_for(sibling).branch, "topic")
-        self.assertEqual(nav.trail_for(sibling).next_commit("B"), "C")
-        verify(walk.pages).release(source)
-        verify(walk.pages, times=0).close()
-        nav.close_navigation(sibling)
-        verify(walk.pages).release(sibling)
-        verify(walk.pages, times=1).close()
+        self.assertEqual(nav.history_for(source).investigation.anchor, "B")
+        self.assertIsNone(nav.history_for(source).trail.next_commit("B"))
+        self.assertEqual(nav.history_for(sibling).investigation.branch, "topic")
+        self.assertEqual(nav.history_for(sibling).trail.next_commit("B"), "C")
+        self.assertIsNot(nav.history_for(source).investigation, walk)
+
 
     def test_converging_walks_keep_their_own_neighbors_even_for_the_same_file(self):
         path = "/repo/one"
         merged, independent = self.view(path), self.view(path)
         nav.inherit_navigation(None, merged, "tip")
         tip, right, left, root = (FileRevision(c, path) for c in ("tip", "right", "left", "root"))
-        first = nav.trail_for(merged)
+        first = nav.history_for(merged).trail
         first.remember_revisions(path, tip, {right: tip})
         first.remember_commits("tip", {"right": "tip"})
         nav.inherit_navigation(merged, independent, "unrelated")
-        second = nav.trail_for(independent)
+        second = nav.history_for(independent).trail
         self.assertIsNone(second.next_revision(path, right))
         self.assertIsNone(second.next_commit("right"))
 
@@ -93,7 +85,7 @@ class TestHistoryNavigation(DeferrableTestCase):
         self.assertEqual(second.previous_commit("right"), "root")
 
         nav.inherit_navigation(merged, independent, "right")
-        reopened = nav.trail_for(independent)
+        reopened = nav.history_for(independent).trail
         self.assertEqual(reopened.previous_revision(path, right), left)
         self.assertEqual(reopened.previous_commit("right"), "left")
         self.assertIsNot(reopened, first)
@@ -101,14 +93,48 @@ class TestHistoryNavigation(DeferrableTestCase):
     def test_reuse_only_inherits_from_a_historical_view_in_the_same_repo(self):
         target = self.view(None)
         nav.inherit_navigation(None, target, "B")
-        original = nav.navigation_for(target)
+        original = nav.history_for(target).investigation
         nav.inherit_navigation(self.view(None), target, "B")
         other_repo = self.view(None, repo="/elsewhere")
         nav.anchor_on_branch(other_repo, "topic", "C")
         nav.inherit_navigation(other_repo, target, "B")
-        self.assertIs(nav.navigation_for(target), original)
+        self.assertIs(nav.history_for(target).investigation, original)
         self.assertEqual(original.anchor, "B")
         self.assertIsNone(original.branch)
+
+
+class TestMergeWalk(GitRepoTestCase):
+    def test_a_window_command_continues_the_same_log(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", *args], cwd=self._temp_dir, startupinfo=startupinfo, text=True
+            ).strip()
+
+        git("switch", "-qc", "left")
+        git("commit", "-q", "--allow-empty", "-m", "left")
+        git("switch", "-qc", "right", "HEAD~")
+        git("commit", "-q", "--allow-empty", "-m", "right")
+        git("merge", "-qm", "join", "left")
+        merge, first, sibling, _ = git("log", "--topo-order", "--format=%h").splitlines()
+
+        self.window.run_command("gs_show_commit", {"commit_hash": merge})
+        patch = self.window.active_view()
+        self.addCleanup(patch.close)
+        patch.run_command("gs_show_commit_open_previous_commit")
+        self.assertEqual(patch.settings().get("git_savvy.show_commit_view.commit"), first)
+
+        # The file has no change here. An unrestricted Diff opened from Show
+        # File must use the patch's *commit* walk, not a new log at `first`.
+        self.window.run_command("gs_show_file_at_commit", {
+            "filepath": str(Path(self._temp_dir, "README.md")), "commit_hash": first
+        })
+        yield lambda: self.window.active_view().settings().get("git_savvy.show_file_at_commit_view")
+        file_view = self.window.active_view()
+        self.addCleanup(file_view.close)
+        self.window.run_command("gs_diff")
+        diff = self.window.active_view()
+        self.addCleanup(diff.close)
+        self.assertEqual(diff.settings().get("git_savvy.diff_view.base_commit"), sibling)
 
 
 class TestInvestigationAcrossViews(GitRepoTestCase):
@@ -154,8 +180,8 @@ class TestInvestigationAcrossViews(GitRepoTestCase):
         self.addCleanup(blame.close)
 
         for view in (revision, inline, blame):
-            self.assertIs(nav.navigation_for(view), nav.navigation_for(patch))
-            self.assertEqual(nav.navigation_for(view).anchor, c)
+            self.assertIs(nav.history_for(view).investigation, nav.history_for(patch).investigation)
+            self.assertEqual(nav.history_for(view).investigation.anchor, c)
         yield lambda: b in blame.name()
         patch.close()
         self.window.focus_view(inline)

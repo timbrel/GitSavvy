@@ -29,6 +29,7 @@ class TestHistoricalInlineDiff(GitRepoTestCase):
         self.assertFalse(line.empty())
         patch.sel().clear()
         patch.sel().add(sublime.Region(line.begin()))
+        first_view = None
         for from_revision in (False, True):
             self.window.focus_view(patch)
             if from_revision:
@@ -36,6 +37,11 @@ class TestHistoricalInlineDiff(GitRepoTestCase):
                 self.addCleanup(self.window.active_view().close)
             self.window.run_command("gs_inline_diff")
             view = self.window.active_view()
+            if first_view is None:
+                self.addCleanup(view.close)
+                first_view = view
+            else:
+                self.assertEqual(view, first_view)
             self.assertEqual(view.settings().get("git_savvy.file_path"), str(new))
             self.assertEqual(self.contents(view), "base line\ntarget line\n")
             view.run_command("gs_inline_diff_refresh")
@@ -48,7 +54,6 @@ class TestHistoricalInlineDiff(GitRepoTestCase):
             self.assertEqual(self.contents(view), "base line\n")
             view.run_command("gs_inline_diff_next_commit")
             self.assertEqual(self.contents(view), "base line\ntarget line\n")
-            view.close()
 
     def test_forward_step_maps_the_cursor_with_the_displayed_whitespace_policy(self):
         setting = "inline_diff_ignore_eol_whitespaces"
