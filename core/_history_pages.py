@@ -15,7 +15,7 @@ import sublime
 from .exceptions import AbortedGitCall, GitSavvyError
 from .fns import pairwise
 from .file_history import HISTORY_PAGE_SIZE, FileHistoryEntry, FileHistoryPage, FileRevision, same_hash
-from .history_stream import stream_history
+from ._history_stream import stream_history
 from .types import CommitHash, FullPath, ShortHash
 from .utils import abort_proc
 

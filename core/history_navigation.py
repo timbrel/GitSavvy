@@ -7,9 +7,10 @@ reader or future. Pending opens own their reads until attached or abandoned.
 """
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import re
 from threading import Lock
-from typing import Callable, Dict, NamedTuple, Optional, Tuple, TypeVar
+from typing import Callable, Dict, Generic, Iterator, NamedTuple, Optional, Tuple, TypeVar
 
 import sublime
 
@@ -17,7 +18,7 @@ from .exceptions import AbortedGitCall, GitSavvyError
 from .file_history import FileRevision
 from .git_command import GitContext
 from .git_future import AbortableFuture, run_as_abortable_future
-from .history_pages import HistoryCursor, HistoryPages
+from ._history_pages import HistoryCursor, HistoryPages
 from .runtime import enqueue_on_ui, ensure_on_ui
 from .types import FullPath, ShortHash
 
@@ -280,6 +281,36 @@ class ViewHistory:
         if edges is None:
             return {}, commit_is_not_on_branch_msg(commit, branch)
         return edges, None
+
+
+class ViewPreparation(Generic[T]):
+    """Run preparation on a worker and keep the opening route until the result is attached or discarded."""
+
+    def __init__(
+        self, window: sublime.Window, origin: sublime.View | None,
+        prepare: Callable[[GitContext, PendingOpen], T]
+    ) -> None:
+        self.context = GitContext(window, origin)
+        self._pending = PendingOpen(self.context)
+        try:
+            self.future = run_as_abortable_future(prepare, self.context, self._pending)
+        except BaseException:
+            self._pending.close()
+            raise
+
+    @contextmanager
+    def result(self) -> Iterator[T]:
+        with closing(self._pending):
+            if self._pending.closed:
+                raise AbortedGitCall("Preparation already closed", show_panel=False)
+            yield self.future.result()
+
+    def attach(self, view: sublime.View, *, reused: bool = False) -> bool:
+        return self._pending.attach(view, reused=reused)
+
+    def abort(self) -> None:
+        self._pending.close()
+        self.future.abort()
 
 
 class PendingOpen:

@@ -9,7 +9,7 @@ from textwrap import dedent
 from unittest import TestCase
 
 from GitSavvy.core.exceptions import AbortedGitCall, GitSavvyError
-from GitSavvy.core.history_stream import _entries, stream_history
+from GitSavvy.core._history_stream import _entries, stream_history
 from GitSavvy.core.git_command import GitCommand
 from GitSavvy.core.file_history import FileHistoryEntry, FileStatus
 from GitSavvy.core.utils import abort_proc, STARTUPINFO

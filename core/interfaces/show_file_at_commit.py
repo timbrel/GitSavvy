@@ -12,7 +12,7 @@ from ..base_commands import GsTextCommand, GsWindowCommand
 from ..exceptions import AbortedGitCall
 from ..fns import chain, filter_
 from ..history_navigation import (
-    NextRevision, PendingOpen, branch_hint_is_gone, commit_is_not_on_branch_msg,
+    NextRevision, PendingOpen, ViewPreparation, branch_hint_is_gone, commit_is_not_on_branch_msg,
     correlated_branch_is_gone_msg, friendly_branch_hint, history_for,
 )
 from ..runtime import (
@@ -22,7 +22,6 @@ from ..runtime import (
 from ..types import CommitHash, FullHash, FullPath, ShortHash
 from ..ui_mixins.quick_panel import show_log_panel
 from ..utils import flash, focus_view
-from ..view_open import ViewPreparation
 from ..view import (
     apply_position, capture_cur_position, create_scratch_view, guess_syntax_for_file,
     replace_view_content, Position)

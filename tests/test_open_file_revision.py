@@ -6,7 +6,7 @@ from threading import current_thread, Event
 import sublime
 from unittesting import DeferrableTestCase
 
-from GitSavvy.core import history_navigation as nav, history_pages, view_open
+from GitSavvy.core import _history_pages as pages, history_navigation as nav
 from GitSavvy.core.git_future import AbortableFuture
 from GitSavvy.core.interfaces import show_file_at_commit as module
 from GitSavvy.core.file_history import FileHistoryEntry, FileRevision
@@ -30,7 +30,7 @@ class TestOpenFileInRepository(GitRepoTestCase):
         release = Event()
         self.addCleanup(unstub)
         self.addCleanup(release.set)
-        stream = history_pages.stream_history
+        stream = pages.stream_history
         starts = []
 
         def delay_tail(cmd, start, filename, limit, got_proc):
@@ -40,7 +40,7 @@ class TestOpenFileInRepository(GitRepoTestCase):
                     raise AssertionError("navigation waited for the rest of the history page")
                 yield entry
 
-        when(history_pages).stream_history(...).thenAnswer(delay_tail)
+        when(pages).stream_history(...).thenAnswer(delay_tail)
         self.window.run_command("gs_show_file_at_commit", {"filepath": str(path)})
         view = self.window.active_view()
         self.addCleanup(view.close)
@@ -112,7 +112,7 @@ class TestWaitingView(DeferrableTestCase):
             self.events.append("create")
             return new_buffer(*args)
 
-        when(view_open).run_as_abortable_future(...).thenAnswer(start)
+        when(nav).run_as_abortable_future(...).thenAnswer(start)
         when(module).new_revision_buffer(...).thenAnswer(create)
         when(module).enqueue_on_worker(...)
         schedule = sublime.set_timeout
@@ -222,7 +222,7 @@ class TestPendingRevisionNavigation(DeferrableTestCase):
             for commit in (start, "ccc3", "aaa2" if start == "aaa4" else "bbb2"):
                 yield FileHistoryEntry(commit, "date", commit, None)
 
-        when(history_pages).stream_history(...).thenAnswer(stream)
+        when(pages).stream_history(...).thenAnswer(stream)
         source_history.previous_commit("aaa4")
         when(module.GitContext).to_short_hash("ccc3").thenReturn("ccc3")
         when(module.GitContext).get_revision_content(self.x).thenReturn("file at X")
@@ -238,7 +238,7 @@ class TestPendingRevisionNavigation(DeferrableTestCase):
             self.prepare = lambda: prepare(cmd, pending)
             return self.future
 
-        when(view_open).run_as_abortable_future(...).thenAnswer(delay)
+        when(nav).run_as_abortable_future(...).thenAnswer(delay)
         schedule = sublime.set_timeout
         when(sublime).set_timeout(...).thenAnswer(schedule)
         when(sublime).set_timeout(ANY, 250).thenAnswer(lambda fn, ms: self.ticks.append(fn))
@@ -384,13 +384,13 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         self.addCleanup(unstub)
         when(module.GitCommand).check_path_from_head(...).thenRaise(AssertionError("Unexpected lookup"))
         walks = []
-        stream = history_pages.stream_history
+        stream = pages.stream_history
 
         def counted(cmd, start, filename, limit, got_proc):
             walks.append((FileRevision(start, filename), current_thread()))
             return stream(cmd, start, filename, limit, got_proc)
 
-        when(history_pages).stream_history(...).thenAnswer(counted)
+        when(pages).stream_history(...).thenAnswer(counted)
         self.window.run_command("gs_show_commit", {"commit_hash": commit})
         patch = self.window.active_view()
         line = patch.find("+line in the patch", 0, sublime.LITERAL)

@@ -11,11 +11,10 @@ from threading import Event
 import sublime
 from unittesting import DeferrableTestCase
 
-from GitSavvy.core import history_pages as pages
+from GitSavvy.core import _history_pages as pages
 from GitSavvy.core.history_navigation import (
-    PendingOpen, close_navigation, history_for, inherit_navigation, reset_navigation
+    PendingOpen, ViewPreparation, close_navigation, history_for, inherit_navigation, reset_navigation
 )
-from GitSavvy.core.view_open import ViewPreparation
 from GitSavvy.core.git_command import GitContext
 from GitSavvy.core.file_history import FileHistoryEntry, FileRevision, FileStatus, commit_info_cache
 from GitSavvy.tests.mockito import unstub, verify, when

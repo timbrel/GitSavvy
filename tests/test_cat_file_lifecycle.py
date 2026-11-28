@@ -131,14 +131,14 @@ class TestCatFileDescendants(TestCase):
         if "sublime" not in sys.modules:
             self.skipTest("Sublime plugin-unload integration runs in the editor test suite")
         from GitSavvy.core import (
-            app_state, git_activity, history_navigation, history_pages, theme_generator, worker_occupancy
+            _history_pages, app_state, git_activity, history_navigation, theme_generator, worker_occupancy
         )
         from GitSavvy.core.commands import context_menu
         from GitSavvy.github import ci_status
 
         calls = []
         for module, name in (
-            (history_navigation, "shutdown_navigation"), (history_pages, "shutdown"),
+            (history_navigation, "shutdown_navigation"), (_history_pages, "shutdown"),
             (worker_occupancy, "on_plugin_unload"),
             (git_activity, "shutdown"), (ci_status, "stop"), (context_menu, "stop_context_menu_watcher"),
             (theme_generator, "stop_watchers"),
