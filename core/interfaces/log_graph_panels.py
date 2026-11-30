@@ -4,7 +4,7 @@ from itertools import chain
 import os
 
 import sublime
-from sublime_plugin import ListInputHandler, TextCommand
+from sublime_plugin import EventListener, ListInputHandler, TextCommand
 
 from ..commands.checkout import branch_ref
 from ..fns import filter_
@@ -16,6 +16,7 @@ from ..runtime import enqueue_on_ui
 __all__ = (
     "gs_log_graph_edit_branches",
     "gs_log_graph_edit_files",
+    "GraphBranchPickerListener",
 )
 
 
@@ -228,12 +229,22 @@ class GraphBranchesInputHandler(ListInputHandler):
         self.refs: list[str] = []
         self.choices: list[str] = []
         self.subset: list[str] = []
+        self.query = ""
         self.keep_open = False
 
     def name(self) -> str:
         return "branch"
 
+    def initial_text(self) -> str:
+        return self.query
+
+    def initial_selection(self) -> list[tuple[int, int]]:
+        end = len(self.query)
+        return [(end, end)]
+
     def list_items(self) -> tuple[list[sublime.ListInputItem], int]:
+        if window := self.command.view.window():
+            branch_picker_inputs[window] = None
         if not self.refs:
             self.load_refs()
         upstreams = self.upstreams_for(self.subset)
@@ -272,10 +283,15 @@ class GraphBranchesInputHandler(ListInputHandler):
     def confirm(self, value: str, event: dict) -> None:
         modifiers = event.get("modifier_keys", {})
         self.keep_open = modifiers.get("ctrl", False) or modifiers.get("primary", False)
+        if window := self.command.view.window():
+            view = branch_picker_inputs.pop(window, None)
+            if self.keep_open and view:
+                self.query = view.substr(sublime.Region(0, view.size()))
 
     def cancel(self) -> None:
         self.command._input_handler = None
         if window := self.command.view.window():
+            branch_picker_inputs.pop(window, None)
             enqueue_on_ui(window.run_command, "hide_overlay")
 
     def ordered_refs(self, selected: list[str]) -> list[str]:
@@ -324,3 +340,17 @@ class GraphBranchesInputHandler(ListInputHandler):
                 branch.relative_committerdate if branch else ""
             )))
         )
+
+
+# A key exists only while the branch picker is open in that window.
+branch_picker_inputs: dict[sublime.Window, sublime.View | None] = {}
+
+
+class GraphBranchPickerListener(EventListener):
+    def on_activated(self, view: sublime.View) -> None:
+        if branch_picker_inputs and view.element() == "command_palette:input":
+            if (window := view.window()) and window in branch_picker_inputs:
+                branch_picker_inputs[window] = view
+
+    def on_pre_close_window(self, window: sublime.Window) -> None:
+        branch_picker_inputs.pop(window, None)
