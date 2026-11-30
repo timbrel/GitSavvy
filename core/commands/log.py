@@ -273,21 +273,24 @@ class gs_log_action(PanelActionMixin, WindowCommand):
             print("RuntimeError: Window has no active view")
             return
 
-        assert self.file_path
+        file_path = self._file_path
+        assert file_path
         commit_hash = self._commit_hash
-        position = capture_cur_position(view)
+        historical_path = self.check_path_from_head(file_path, commit_hash)
+        position = capture_cur_position(view) if self.file_path == file_path else None
         if position is not None:
             row, col, offset = position
             line = self.reverse_find_matching_lineno_between_files(
-                (commit_hash, self.filename_at_commit(self.file_path, commit_hash)),
-                (None, self.file_path),
+                (commit_hash, historical_path),
+                (None, file_path),
                 row + 1
             )
             position = Position(line - 1, col, offset)
 
         self.window.run_command("gs_show_file_at_commit", {
             "commit_hash": commit_hash,
-            "filepath": self._file_path,
+            "filepath": file_path,
+            "historical_filepath": historical_path,
             "position": position,
             "lang": view.settings().get('syntax')
         })
@@ -301,7 +304,7 @@ class gs_log_action(PanelActionMixin, WindowCommand):
     def checkout_file_at_commit(self):
         assert self._file_path
         file_path = (
-            self.filename_at_commit(self._file_path, self._commit_hash)
+            self.check_path_from_head(self._file_path, self._commit_hash)
             if self.project_settings.get("log_follow_rename") else
             self._file_path
         )

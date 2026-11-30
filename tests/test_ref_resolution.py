@@ -65,7 +65,7 @@ class TestCommitRefResolution(TestCase):
         for kind in ("commit", "tree", "blob", "tag"):
             oid = "a" * 40
             when(cat_file).read_object_metadata(
-                git, [kind], show_panel_on_error=False
+                git, [kind], show_panel_on_error=False, for_resolve=True
             ).thenReturn([f"{oid} {kind}"])
             self.assertEqual(oid, git.resolve(kind))
         verify(git, times=0).git(...)
@@ -85,7 +85,7 @@ class TestCommitRefResolution(TestCase):
     def test_missing_metadata_preserves_rev_parse_error_policy(self, policy, throw, panel) -> None:
         git = ModernGit()
         when(cat_file).read_object_metadata(
-            git, ["missing"], show_panel_on_error=False
+            git, ["missing"], show_panel_on_error=False, for_resolve=True
         ).thenReturn(["missing missing"])
         when(git).git(
             "rev-parse", "--verify", None, "missing",
@@ -95,15 +95,15 @@ class TestCommitRefResolution(TestCase):
         verify(git, times=1).git(...)
         verify(cat_file, times=1).read_object_metadata(...)
 
-    @p.expand([((2, 44, 1), True), ((2, 45, 0), False)])
-    def test_unsupported_contexts_keep_rev_parse(self, version, reftable) -> None:
+    @p.expand([((2, 44, 1), True, "HEAD"), ((2, 44, 1), False, "HEAD"), ((2, 45, 0), False, "main")])
+    def test_unsupported_contexts_keep_rev_parse(self, version, reftable, ref) -> None:
         git = ModernGit()
         git.git_version = version
         git.repo_uses_reftable = reftable
         when(cat_file).read_object_metadata(...).thenRaise(AssertionError("Unexpected metadata query"))
-        when(git).git("rev-parse", "--verify", None, "HEAD",
+        when(git).git("rev-parse", "--verify", None, ref,
                        throw_on_error=True, show_panel_on_error=True).thenReturn("a" * 40 + "\n")
-        self.assertEqual("a" * 40, git.resolve("HEAD"))
+        self.assertEqual("a" * 40, git.resolve(ref))
         verify(cat_file, times=0).read_object_metadata(...)
 
     @p.expand([((2, 44, 1), True), ((2, 45, 0), False)])
@@ -126,7 +126,7 @@ class TestCommitRefResolution(TestCase):
 
     def test_transport_failure_falls_back_without_opening_a_panel(self) -> None:
         git = ModernGit()
-        when(cat_file).read_object_metadata(git, ["HEAD"], show_panel_on_error=False).thenRaise(
+        when(cat_file).read_object_metadata(git, ["HEAD"], show_panel_on_error=False, for_resolve=True).thenRaise(
             GitSavvyError("reader failed", show_panel=False)
         )
         when(git).git("rev-parse", "--verify", None, "HEAD",

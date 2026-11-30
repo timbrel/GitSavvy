@@ -34,7 +34,6 @@ from sublime_plugin import EventListener
 from .. import store, utils
 from ..base_commands import GsTextCommand
 from ..fns import filter_, pairwise, take
-from ..git_command import GitSavvyError
 from ..runtime import (
     enqueue_on_ui,
     enqueue_on_worker,
@@ -423,28 +422,15 @@ def on_status_update_(repo_path, repo_is_dirty):
 store.subscribe("*", {"head"}, on_status_update)
 
 
-def resolve_commit_to_follow_after_rebase(self, commitish):
-    # type: (GsTextCommand, str) -> None
+def resolve_commit_to_follow_after_rebase(self: GsTextCommand, commitish: str) -> None:
     """Resolve a commit after a rebase changed its hash and set to `follow`"""
     # Typically the "commitish" a rebase begins with refers a parent commit
     # and its first child is the actual commit the user is interested in.
     # A typical form is then `abcdef^` if it is not a branch name.
-    try:
-        to_follow: str = (
-            self.next_commit(commitish)
-            or self.resolve(commitish, short=True)
-        )
-    except GitSavvyError as err:
-        # Root commits don't have a parent and so the "^" suffix refers
-        # not a valid revision.  Assume "HEAD" is a good position.
-        if "fatal: bad revision " in err.stderr:
-            to_follow = "HEAD"
-        else:
-            raise
-
-    if to_follow:
-        settings = self.view.settings()
-        settings.set("git_savvy.log_graph_view.follow", to_follow)
+    # A root commit has no parent; fall back to the checkout in that case.
+    commit = self.resolve(commitish, short=True, on_error="ignore")
+    to_follow = (self.next_commit(commit, branch_hint="HEAD") or commit) if commit else "HEAD"
+    self.view.settings().set("git_savvy.log_graph_view.follow", to_follow)
 
 
 class gs_log_graph_refresh(GsTextCommand):

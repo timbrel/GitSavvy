@@ -15,7 +15,7 @@ from ..git_command import GitCommand
 from ..parse_diff import SplittedDiff
 from ..runtime import ensure_on_ui, enqueue_on_worker
 from ..text_helper import TextRange
-from ..types import ShortHash
+from ..types import FullPath, ShortHash
 from ..caches import Cache, cached_until_focus_switch
 from ..utils import flash, flash_regions, focus_view
 from ..view import create_scratch_view, replace_view_content
@@ -318,10 +318,15 @@ class gs_show_commit_open_previous_commit(GsTextCommand):
                     return
 
         settings = view.settings()
-        file_path: Optional[str] = settings.get("git_savvy.file_path")
+        file_path: Optional[FullPath] = settings.get("git_savvy.file_path")
         commit_hash: ShortHash = settings.get("git_savvy.show_commit_view.commit")
 
-        previous_commit = show_file_at_commit.get_previous_commit(self, view, commit_hash, file_path)
+        if file_path:
+            revision = show_file_at_commit.revision_for_worktree_path(self, commit_hash, file_path)
+            previous = show_file_at_commit.get_previous_revision(view, revision, self.previous_revision)
+            previous_commit = previous.commit_hash if previous else None
+        else:
+            previous_commit = show_file_at_commit.get_previous_commit(self, view, commit_hash)
         if not previous_commit:
             flash(view, "No older commit found.")
             return
@@ -346,14 +351,18 @@ class gs_show_commit_open_next_commit(GsTextCommand):
                     return
 
         settings = view.settings()
-        file_path: Optional[str] = settings.get("git_savvy.file_path")
+        file_path: Optional[FullPath] = settings.get("git_savvy.file_path")
         commit_hash: ShortHash = settings.get("git_savvy.show_commit_view.commit")
-        next_commit = show_file_at_commit.get_next_commit(self, view, commit_hash, file_path)
-        if next_commit.error_message:
-            flash(view, next_commit.error_message)
+        if file_path:
+            revision = show_file_at_commit.revision_for_worktree_path(self, commit_hash, file_path)
+            following, error = show_file_at_commit.get_next_revision(self, view, revision)
+            commit = following.commit_hash if following else None
+        else:
+            commit, error = show_file_at_commit.get_next_commit(self, view, commit_hash)
+        if error:
+            flash(view, error)
             return
 
-        commit = next_commit.commit_hash
         if not commit:
             flash(view, "No newer commit found.")
             return

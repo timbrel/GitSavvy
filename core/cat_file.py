@@ -24,8 +24,7 @@ if TYPE_CHECKING:
 if "shutdown" in globals():
     globals()["shutdown"]()
 
-# Custom batch formats date to Git 1.8.4. Persistence is deliberately limited
-# to reftable; files repositories retain their cheap direct metadata reads.
+# Custom batch formats date to Git 1.8.4.
 BATCH_CHECK = "--batch-check=%(objectname) %(objecttype)"
 # Older maintenance backports suppress fetching but may die instead of returning
 # `missing`. 2.45 also clears fetch_if_missing during repository setup.
@@ -45,13 +44,15 @@ _enabled = True
 
 
 def read_object_metadata(
-    git: _GitCommand, refs: list[str], *, show_panel_on_error: bool = True
+    git: _GitCommand, refs: list[str], *, show_panel_on_error: bool = True, for_resolve: bool = False
 ) -> list[str]:
     """Return one batch-check line per expression, preserving input order.
 
     Successful lines contain an object ID and type, including non-commits.
     Missing/ambiguous lines contain the original expression and that status.
     Callers handle filtering; fatal Git errors fail the request instead.
+    for_resolve opts in to a files reader for HEAD's ID, not its type:
+    Git may cache the latter via replacement objects.
     """
     if not refs:
         return []
@@ -77,7 +78,8 @@ def read_object_metadata(
         ):
             raise ReaderError("Unsupported cat-file expression (newline, NUL or excessive length)")
 
-        if not is_enabled_for(git):
+        ref = refs[0] if for_resolve and len(refs) == 1 else None
+        if not is_enabled_for(git, ref):
             return git.git(
                 "cat-file", BATCH_CHECK, stdin="\n".join(refs) + "\n",
                 show_panel_on_error=show_panel_on_error
@@ -118,16 +120,29 @@ def read_object_metadata(
         ) from None
 
 
-def is_enabled_for(git: _GitCommand) -> bool:
-    """Whether this repository/client combination supports persistent metadata."""
+def is_enabled_for(git: _GitCommand, ref: str | None = None) -> bool:
+    """Reftable supports general queries; files supports only plain HEAD resolution."""
     if git.git_version < GIT_SUPPORTS_NO_LAZY_FETCH:
         return False
     try:
-        return git.repo_uses_reftable
+        if git.repo_uses_reftable:
+            return True
     except (DetachedView, ValueError):
         # Eligibility is optional. Let the original git() path report failed
         # repository discovery with its usual panel policy and detached logging.
         return False
+
+    if ref != "HEAD" or not _enabled:
+        return False
+    # The packed-refs fingerprint below belongs to the discovered repository.
+    # Don't substitute a reader if Git could have been pointed elsewhere, or
+    # if the caller has customized the rev-parse we're about to replace.
+    environ = git._git_environment(git.some_window())
+    return not (
+        any(k in environ for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"))
+        or git._add_global_flags("rev-parse", []) != ["rev-parse"]
+        or git._add_global_flags("cat-file", []) != ["cat-file"]
+    )
 
 
 def start() -> None:
@@ -206,11 +221,14 @@ def context_files(git: _GitCommand, environ: dict[str, str]) -> tuple:
     # to local configuration, alternates or cached shallow state. This is not a
     # complete config dependency watcher: reload for global/include-file edits.
     shallow_file = environ.get("GIT_SHALLOW_FILE", os.path.join(git.git_common_dir, "shallow"))
+    # With core.checkStat=minimal, Git can miss a packed-refs replacement
+    # with the same size and mtime. Our signature includes file identity too.
+    refs_file = os.path.join("reftable", "tables.list") if git.repo_uses_reftable else "packed-refs"
     paths = [
         git.repo_config_path,
         os.path.join(git.git_dir, "config.worktree"),
         os.path.join(git.git_common_dir, "objects", "info", "alternates"),
-        os.path.join(git.git_common_dir, "reftable", "tables.list"),
+        os.path.join(git.git_common_dir, refs_file),
         os.path.join(git.repo_path, shallow_file),
     ]
     return tuple(file_signature(path) for path in paths)

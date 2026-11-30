@@ -1,16 +1,15 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import email.utils
-from itertools import chain, groupby
+from itertools import groupby
 import os
 import re
-from typing import Generic, Iterator, List, Literal, NamedTuple, Optional, overload, Sequence, TypeVar
-from typing_extensions import TypeAlias
+from typing import Callable, Iterator, List, Literal, NamedTuple, Optional, overload, Sequence
 
 from .. import cat_file
 from ..exceptions import AbortedGitCall, GitSavvyError
 from GitSavvy.core.dates import fuzzy
-from GitSavvy.core.fns import last, pairwise, take
+from GitSavvy.core.fns import pairwise
 from GitSavvy.core.git_command import mixin_base
 from GitSavvy.core.parse_diff import Hunk, SplittedDiff
 from GitSavvy.core.caches import Cache, cached
@@ -57,14 +56,20 @@ class FileHistoryEntry(NamedTuple):
     subject: str
     status: Optional[FileStatus]
 
+    def remember_commit(self) -> ShortHash:
+        commit_info_cache[self.short_hash] = CommitHistoryInfo(self.subject, self.date)
+        return self.short_hash
 
-T = TypeVar("T", bound=Optional[str])
-FileHistoryKey: TypeAlias = "tuple[str, T]"
+
+class FileRevision(NamedTuple):
+    """A file in a commit's tree. The full filename is its name *in that tree*."""
+    commit_hash: CommitHash
+    filename: FullPath
 
 
-class FileHistoryInfo(NamedTuple, Generic[T]):
-    filename_at_commit: T
-    previous_commit: ShortHash | None
+class FileHistory(NamedTuple):
+    recent: FileRevision | None    # last change at or before the snapshot
+    previous: FileRevision | None  # last change strictly before it
 
 
 class CommitHistoryInfo(NamedTuple):
@@ -72,17 +77,35 @@ class CommitHistoryInfo(NamedTuple):
     date: str
 
 
-class FileHistoryCache(Cache):
-    def __getitem__(self, key: FileHistoryKey[T]) -> FileHistoryInfo[T]:
-        return super().__getitem__(key)
+# Backward links have no branch ambiguity. Forward links belong to the
+# view that selected the tip, not to the file revision.
+file_history: dict[FileRevision, FileHistory] = Cache(maxsize=8192)
+previous_by_commit: dict[ShortHash, ShortHash | None] = Cache(maxsize=8192)
+commit_info_cache: dict[str, CommitHistoryInfo] = Cache(maxsize=8192)
+HISTORY_PAGE_SIZE = 200
 
-    def __setitem__(self, key: FileHistoryKey[T], value: FileHistoryInfo[T]) -> None:
-        super().__setitem__(key, value)
 
+class FileHistoryPage:
+    """Publish immutable links as records arrive; the last record is still lookahead."""
 
-CommitInfoCache: TypeAlias = "dict[str, CommitHistoryInfo]"
-file_history_cache = FileHistoryCache(maxsize=8192)
-commit_info_cache: CommitInfoCache = Cache(maxsize=8192)
+    def __init__(self, filename: FullPath, to_full_path: Callable[[str], FullPath]) -> None:
+        self.filename = filename
+        self.to_full_path = to_full_path
+        self.revisions: list[FileRevision] = []
+
+    def append(self, entry: FileHistoryEntry, *, cache_previous: bool = True) -> None:
+        revision = FileRevision(entry.remember_commit(), self.filename)
+        if cache_previous and self.revisions:
+            newer = self.revisions[-1]
+            file_history[newer] = FileHistory(newer, revision)
+        self.revisions.append(revision)
+        if entry.status and entry.status.to_path is not None:
+            self.filename = self.to_full_path(entry.status.from_path)
+
+    def mark_root(self) -> None:
+        if self.revisions:
+            root = self.revisions[-1]
+            file_history[root] = FileHistory(root, None)
 
 
 def is_dynamic_ref(ref: Optional[str]) -> bool:
@@ -246,15 +269,14 @@ class HistoryMixin(mixin_base):
         sha = self.git("rev-list", "--merges", "-1", "{0}~1..{0}".format(commit_hash)).strip()
         return sha != ""
 
-    def commit_is_ancestor_of_head(self, commit_hash):
-        # type: (str) -> bool
+    def commit_is_ancestor_of_head(self, commit_hash: str) -> bool:
+        return self._commit_is_ancestor(commit_hash, "HEAD")
+
+    def _commit_is_ancestor(self, commit_hash: str, tip: str) -> bool:
         try:
-            self.git_throwing_silently(
-                "merge-base",
-                "--is-ancestor",
-                commit_hash,
-                "HEAD",
-            )
+            self.git_throwing_silently("merge-base", "--is-ancestor", commit_hash, tip)
+        except AbortedGitCall:
+            raise
         except GitSavvyError:
             return False
         else:
@@ -301,10 +323,10 @@ class HistoryMixin(mixin_base):
         if (
             commitish and not short
             and "@{" not in commitish  # cat-file is known to die on out-of-range reflogs
-            and cat_file.is_enabled_for(self)
+            and cat_file.is_enabled_for(self, commitish)
         ):
             try:
-                line, = cat_file.read_object_metadata(self, [commitish], show_panel_on_error=False)
+                line, = cat_file.read_object_metadata(self, [commitish], show_panel_on_error=False, for_resolve=True)
             except AbortedGitCall:
                 raise
             except GitSavvyError:
@@ -415,76 +437,68 @@ class HistoryMixin(mixin_base):
             self.update_store({"short_hash_length": short_hash_length})
         return short_hash_length
 
-    def filename_at_commit(self, filename: FullPath, commit_hash: str) -> FullPath:
-        if is_dynamic_ref(commit_hash):
-            return self._filename_at_commit(filename, commit_hash)
+    def guess_worktree_path(self, rev: FileRevision) -> FullPath:
+        """Best effort for opening/identifying a worktree file, not a blob lookup."""
+        if os.path.exists(rev.filename) or not self.commit_is_ancestor_of_head(rev.commit_hash):
+            return rev.filename
+        return self.check_path_at_newer_commit(rev, self.resolve("HEAD"))
 
-        key = (commit_hash, filename)
-        try:
-            return file_history_cache[key].filename_at_commit
-        except KeyError:
-            self._fetch_info_for_commit_file_path_pairs(filename, commit_hash)
-            return file_history_cache[key].filename_at_commit
+    @cached(not_if={})
+    def check_path_at_older_commit(self, rev: FileRevision, older_commit: CommitHash) -> FullPath:
+        """Follow the name at rev backwards to an ancestor tree."""
+        if rev.commit_hash == older_commit:
+            return rev.filename
+        known: FileRevision | None = rev
+        while known:
+            if same_hash(known.commit_hash, older_commit):
+                return known.filename
+            entry = file_history.get(known)
+            known = entry.previous if entry else None
 
-    @cached(not_if={"commit_hash": is_dynamic_ref})
-    def _filename_at_commit(self, filename: FullPath, commit_hash: str) -> FullPath:
-        lines = self.git(
-            "log",
-            "--format=",  # we don't need any commit info beside the name status
-            "--follow",
-            "--name-status",
-            "{}..".format(commit_hash),
-            "--", filename
-        ).strip().splitlines()
+        return self._follow_path_back(rev.filename, rev.commit_hash, older_commit)
 
-        try:
-            return self.to_full_path(lines[-1].split("\t")[1])
-        except IndexError:
+    def check_path_from_head(self, filename: FullPath, older_commit: CommitHash) -> FullPath:
+        """Start the rename walk at HEAD without resolving a moving cache key."""
+        if older_commit == "HEAD":
             return filename
+        return self._follow_path_back(filename, "HEAD", older_commit)
 
-    def filename_at_head(self, filename: FullPath, commit_hash: str) -> FullPath:
-        if os.path.exists(filename):
-            return filename
+    def _follow_path_back(self, filename: FullPath, start: str, older_commit: CommitHash) -> FullPath:
+        output = self.git(
+            "log", "--format=", "--follow", "--name-status", "-z",
+            f"{older_commit}..{start}", "--", filename
+        )
+        for status in parse_name_status_z(output):
+            if status.to_path is not None:
+                filename = self.to_full_path(status.from_path)
+        return filename
 
-        if not self.commit_is_ancestor_of_head(commit_hash):
-            return filename
-
-        current_filename = self.to_short_path(filename)
-        seen = set()
-        while current_filename not in seen:
-            seen.add(current_filename)
-            next_filename = self._next_filename_after_commit(current_filename, commit_hash)
-            if not next_filename or next_filename == current_filename:
+    @cached(not_if={})
+    def check_path_at_newer_commit(self, rev: FileRevision, newer_commit: CommitHash) -> FullPath:
+        """Follow renames toward this descendant, irrespective of names on disk."""
+        if rev.commit_hash == newer_commit:
+            return rev.filename
+        commit, filename = rev
+        while not same_hash(commit, newer_commit):
+            # With a single pathspec, a rename away is visible as a deletion.
+            # Inspect the first such commit unfiltered to learn the destination.
+            deletions = self.git(
+                "log", "--ancestry-path", "--topo-order", "--reverse", "--no-renames",
+                "--diff-filter=D", "--format=%H", f"{commit}..{newer_commit}", "--", filename
+            ).splitlines()
+            if not deletions:
                 break
-            current_filename = next_filename
-
-        return self.to_full_path(current_filename)
-
-    def _next_filename_after_commit(self, filename: ShortPath, commit_hash: str) -> ShortPath | None:
-        commit = self.git(
-            "log",
-            "--follow",
-            "--format=%H",
-            "--name-status",
-            "-1",
-            "-z",
-            "{}..HEAD".format(commit_hash),
-            "--",
-            filename
-        ).split("\0", 1)[0].strip()
-        if not commit:
-            return None
-
-        return self._renamed_filename_at_commit(filename, commit)
-
-    @cached(not_if={"commit_hash": is_dynamic_ref})
-    def _renamed_filename_at_commit(self, filename: ShortPath, commit_hash: FullHash) -> ShortPath | None:
-        name_status = self.git("show", "--name-status", "--format=", "-z", commit_hash)
-        for file_status in parse_name_status_z(name_status):
-            if file_status.mode.startswith("R") and file_status.from_path == filename:
-                return file_status.to_path
-
-        return None
+            commit = FullHash(deletions[0])
+            source = self.to_short_path(filename)
+            output = self.git("show", "--find-renames", "--name-status", "--format=", "-z", commit)
+            target = next((
+                s.to_path for s in parse_name_status_z(output)
+                if s.mode.startswith("R") and s.from_path == source
+            ), None)
+            if not target:
+                break
+            filename = self.to_full_path(target)
+        return filename
 
     @cached(not_if={"base_commit": is_dynamic_ref, "target_commit": is_dynamic_ref})
     def list_touched_filenames(
@@ -507,6 +521,9 @@ class HistoryMixin(mixin_base):
         output = self.git("ls-tree", "-r", "-z", "--name-only", commit, "--", *paths)
         return {path for path in output.split("\0") if path}
 
+    def get_revision_content(self, rev: FileRevision) -> str:
+        return self.get_file_content_at_commit(rev.filename, rev.commit_hash)
+
     @cached(not_if={"commit_hash": is_dynamic_ref})
     def get_file_content_at_commit(self, filename: str, commit_hash: Optional[str]) -> str:
         filename = self.to_short_path(filename)
@@ -514,8 +531,8 @@ class HistoryMixin(mixin_base):
 
     def find_matching_lineno_in_file_history(
         self,
-        base_commit: Optional[str],
-        target_commit: Optional[str],
+        base_commit: CommitHash | None,
+        target_commit: CommitHash | None,
         line: int,
         file_path: FullPath
     ) -> int:
@@ -527,17 +544,19 @@ class HistoryMixin(mixin_base):
         `base_commit` is None.  The result is the corresponding line at
         `target_commit`, or in the working tree if `target_commit` is None.
         """
+        if not (base_commit or target_commit):
+            return line
         target: tuple[Optional[str], str]
         if base_commit:
-            base = (base_commit, self.filename_at_commit(file_path, base_commit))
+            base = FileRevision(base_commit, self.check_path_from_head(file_path, base_commit))
             if target_commit:
-                target = (target_commit, self.filename_at_commit(file_path, target_commit))
+                target = FileRevision(target_commit, self.check_path_from_head(file_path, target_commit))
             else:
                 target = (None, file_path)
             return self.find_matching_lineno_between_files(base, target, line)
 
         if target_commit:
-            target = (target_commit, self.filename_at_commit(file_path, target_commit))
+            target = FileRevision(target_commit, self.check_path_from_head(file_path, target_commit))
             return self.reverse_find_matching_lineno_between_files(
                 target,
                 (None, file_path),
@@ -678,7 +697,7 @@ class HistoryMixin(mixin_base):
             if metadata.to_length == 0:
                 to_start += 1
             elif metadata.from_length == 0:
-                to_start -= 1
+                from_start += 1
             from_end = from_start + metadata.from_length
             to_end = to_start + metadata.to_length
 
@@ -719,36 +738,15 @@ class HistoryMixin(mixin_base):
             rv += stdout.decode("utf-8", "replace")
         return rv
 
-    def commit_subject_and_date(self, commit_hash: ShortHash, file_path: FullPath | None = None) -> CommitInfo:
-        """
-
-        Note: Providing `file_path` can affect the return value!
-              Only use if you know that (commit_hash, file_path) is a valid pair
-              to warm up the cache.
-              E.g. the semantics of ("HEAD", <file_path>) is: return the CommitInfo
-              of the *most recent* commit that change <file_path>.
-              But ("HEAD", None) returns the CommitInfo of the HEAD commit.
-        """
-
-        def to_commit_info(info: CommitHistoryInfo) -> CommitInfo:
-            return CommitInfo(
-                commit_hash,
-                info.subject,
-                info.date
-            )
-
-        # `commit_hash` may be a ref (like "HEAD" or a branch name).
-        # If so the key lookup will always fail since we cache by commit_hash,
-        # resulting in a fresh fetch.
+    def commit_subject_and_date(self, commit_hash: ShortHash) -> CommitInfo:
         try:
-            return to_commit_info(commit_info_cache[commit_hash])
+            info = commit_info_cache[commit_hash]
         except KeyError:
-            hashes = self._fetch_info_for_commit_file_path_pairs(file_path, commit_hash)
-            if not hashes:
-                raise ValueError(
-                    f"no history for {file_path!r} reachable from {commit_hash!r}"
-                )
-            return to_commit_info(commit_info_cache[hashes[0]])
+            entry = next(self._history_entries(commit_hash, None, None, limit=1), None)
+            if entry is None:
+                raise ValueError(f"no history reachable from {commit_hash!r}")
+            info = commit_info_cache[entry.remember_commit()]
+        return CommitInfo(commit_hash, info.subject, info.date)
 
     def commit_subject_and_date_from_patch(self, patch: str) -> CommitInfo:
         commit_hash: FullHash | None = None
@@ -768,57 +766,49 @@ class HistoryMixin(mixin_base):
             raise ValueError("Patch does not contain a commit hash")
         return CommitInfo(self.to_short_hash(commit_hash), subject, date)
 
-    def previous_commit(
-        self,
-        current_commit: str,
-        file_path: str | None = None,
-        follow: bool = False
-    ) -> ShortHash | None:
-        if file_path and not follow:
-            return self._previous_commit(current_commit, file_path, follow)
-
-        # `current_commit` may be a ref (like "HEAD" or a branch name).
-        # If so the key lookup will always fail since we cache by commit_hash,
-        # resulting in a fresh fetch.
+    def previous_commit(self, current_commit: str) -> ShortHash | None:
+        """Previous entry in the unfiltered, topologically ordered commit log."""
         try:
-            return file_history_cache[(current_commit, file_path)].previous_commit
+            return previous_by_commit[ShortHash(current_commit)]
         except KeyError:
-            hashes = self._fetch_info_for_commit_file_path_pairs(file_path, current_commit)
-            return (
-                file_history_cache[(hashes[0], file_path)].previous_commit
-                if hashes else
-                None
-            )
+            history = self._walk_commits(current_commit)
+            return previous_by_commit[history[0]] if history else None
 
-    @cached(not_if={"current_commit": is_dynamic_ref})
-    def _previous_commit(self, current_commit, file_path=None, follow=False):
-        # type: (str, Optional[str], bool) -> ShortHash | None
-        return last(
-            self._log_commits_linewise(current_commit, file_path, follow, limit=2),
-            None
-        )
+    def recent_commit(self, current_commit: str) -> ShortHash:
+        """Without a file filter the most recent commit is the starting ref itself."""
+        return self.resolve(current_commit, short=True)
 
-    def recent_commit(
-        self,
-        current_commit: str,
-        file_path: str | None = None,
-        follow: bool = None,
-    ) -> ShortHash | None:
-        if file_path and follow is False:
-            return self._recent_commit(current_commit, file_path, follow)
+    def revision_at_head(self, filename: FullPath) -> FileRevision:
+        return FileRevision(self.resolve("HEAD"), filename)
 
-        return next(
-            iter(self._fetch_info_for_commit_file_path_pairs(file_path, current_commit)),
-            None
-        )
+    def recent_revision_at_head(self, filename: FullPath, *, limit: int | None = None) -> FileRevision | None:
+        """Walk from today's HEAD; cache the returned revisions, never HEAD."""
+        history = self._walk_revisions("HEAD", filename, limit=limit)
+        return history[0] if history else None
 
-    @cached(not_if={"current_commit": is_dynamic_ref})
-    def _recent_commit(self, current_commit, file_path=None, follow=False):
-        # type: (str, Optional[str], bool) -> ShortHash | None
-        return last(
-            self._log_commits_linewise(current_commit, file_path, follow, limit=1),
-            None
-        )
+    def recent_revision(self, rev: FileRevision) -> FileRevision | None:
+        """Most recent change to this file *at or before* rev (inclusive)."""
+        return self._file_history_at(rev).recent
+
+    def previous_revision(self, rev: FileRevision, *, limit: int | None = None) -> FileRevision | None:
+        """Most recent change *before* rev. Limit cold reads to 2 for a single step."""
+        return self._file_history_at(rev, limit=limit).previous
+
+    def _file_history_at(self, rev: FileRevision, *, limit: int | None = None) -> FileHistory:
+        try:
+            return file_history[rev]
+        except KeyError:
+            history = self._walk_revisions(rev.commit_hash, rev.filename, limit=limit)
+            if not history:
+                info = FileHistory(None, None)
+            else:
+                recent = history[0]
+                info = (
+                    file_history[recent] if same_hash(rev.commit_hash, recent.commit_hash)
+                    else FileHistory(recent, recent)
+                )
+            file_history[rev] = info
+            return info
 
     def recent_commit_for_line_range(
         self,
@@ -837,38 +827,49 @@ class HistoryMixin(mixin_base):
             None
         )
 
-    def next_commit(
-        self,
-        current_commit: str,
-        file_path: str | None = None,
-        follow: bool = False
-    ) -> ShortHash | None:
-        return last(
-            self._log_commits_linewise(f"{current_commit}..", file_path, follow),
-            None
-        )
+    def next_commit(self, current_commit: ShortHash, branch_hint: str | None = None) -> ShortHash | None:
+        links = self.next_commits(current_commit, branch_hint)
+        return links.get(current_commit) if links else None
 
     def next_commits(
-        self,
-        current_commit: ShortHash,
-        file_path: str | None = None,
-        branch_hint: str | None = None,
+        self, current_commit: ShortHash, branch_hint: str | None = None
     ) -> dict[ShortHash, ShortHash] | None:
-        if branch_hint is None:
-            branch_hint = self.get_branch_hint_for_commit(current_commit)
-
-        hashes = self._fetch_info_for_commit_file_path_pairs(
-            file_path, start_commit=branch_hint, stop_at=current_commit
-        )
-        if not hashes or hashes[-1] != current_commit:
+        tip = self.get_branch_hint_for_commit(current_commit) if branch_hint is None else branch_hint
+        history = self._walk_commits(tip or "HEAD", stop_at=current_commit)
+        if not history or history[-1] != current_commit:
             return None
+        return {older: newer for newer, older in pairwise(history)}
 
-        return {
-            right: left
-            for left, right in pairwise(hashes)
-        }
+    def next_revision(self, rev: FileRevision, branch_hint: str | None = None) -> FileRevision | None:
+        links = self.next_revisions(rev, branch_hint)
+        return links.get(rev) if links else None
+
+    def next_revisions(
+        self, rev: FileRevision, branch_hint: str | None = None
+    ) -> dict[FileRevision, FileRevision] | None:
+        """Newer changes on the selected branch, not necessarily on HEAD."""
+        branch = self.get_branch_hint_for_commit(rev.commit_hash) if branch_hint is None else branch_hint
+        tip = self.resolve(branch or "HEAD", on_error="suppress_panel")
+        if same_hash(rev.commit_hash, tip):
+            return {}
+        tip_path = self.check_path_at_newer_commit(rev, tip)
+        history = self._walk_revisions(tip, tip_path, stop_at=rev.commit_hash)
+        if history and same_hash(history[-1].commit_hash, rev.commit_hash):
+            if history[-1].filename != rev.filename:
+                return None
+            history[-1] = rev  # preserve the caller's hash abbreviation
+        elif self._commit_is_ancestor(rev.commit_hash, tip):
+            # A snapshot need not itself have changed the file. It is a
+            # navigation starting point, not a previous change to cache.
+            history.append(rev)
+        else:
+            return None
+        return {older: newer for newer, older in pairwise(history)}
 
     def get_branch_hint_for_commit(self, commit_hash: str) -> str:
+        """Prefer the checked-out branch if it contains the commit, else the
+        most recently committed local or remote branch that contains it.
+        """
         try:
             return next(iter(
                 self.git_throwing_silently(
@@ -877,9 +878,12 @@ class HistoryMixin(mixin_base):
                     "--contains",
                     commit_hash,
                     "--sort=-committerdate",
-                    "--sort=-HEAD"
+                    "--sort=-HEAD",
+                    "refs/heads", "refs/remotes"
                 ).strip().splitlines()
             ))
+        except AbortedGitCall:
+            raise
         except (GitSavvyError, StopIteration):
             if self.commit_is_ancestor_of_head(commit_hash):
                 return ""
@@ -893,8 +897,7 @@ class HistoryMixin(mixin_base):
         file_path: FullPath,
         line_range: tuple[int, int]
     ) -> list[ShortHash]:
-        file_path_at_commit = self.filename_at_commit(file_path, current_commit)
-        relative_path = self.to_short_path(file_path_at_commit)
+        relative_path = self.to_short_path(file_path)
         start_line, end_line = line_range
         output = self.git(
             "log",
@@ -909,132 +912,47 @@ class HistoryMixin(mixin_base):
             if record and (line := record.splitlines()[0])
         ]
 
-    def _log_commits_linewise(
-        self,
-        commitish: Optional[str],
-        file_path: Optional[str],
-        follow: bool,
-        limit: Optional[int] = None
-    ) -> Iterator[ShortHash]:
-        if follow and not file_path:
-            raise RuntimeError("follow=True requires file_path")
+    def _walk_commits(self, start: str, stop_at: str | None = None) -> list[ShortHash]:
+        history = [
+            e.remember_commit() for e in self._history_entries(start, None, stop_at, limit=HISTORY_PAGE_SIZE + 1)
+        ]
+        for newer, older in pairwise(history):
+            previous_by_commit[newer] = older
+        if history and stop_at is None and len(history) <= HISTORY_PAGE_SIZE:
+            previous_by_commit[history[-1]] = None
+        return history
 
-        return (
-            ShortHash(line.strip())
-            for line in self.git_streaming(
-                "log",
-                "--format=%h",
-                "--topo-order",
-                "--follow" if follow else None,
-                None if limit is None else f"-{limit}",
-                commitish,
-                "--",
-                file_path,
-                show_panel_on_error=False
-            )
+    def _walk_revisions(
+        self, start: str, filename: FullPath, *, limit: int | None = None, stop_at: str | None = None
+    ) -> list[FileRevision]:
+        if limit is None:
+            limit = HISTORY_PAGE_SIZE + 1
+        if limit < 2:
+            raise ValueError("a revision walk needs room for its predecessor")
+        page = FileHistoryPage(filename, self.to_full_path)
+        for entry in self._history_entries(start, filename, stop_at, limit=limit):
+            # Excluding stop_at's parents can hide intervening file changes.
+            # Those neighbors belong to this range, not the shared history.
+            page.append(entry, cache_previous=stop_at is None)
+        if stop_at is None and len(page.revisions) < limit:
+            page.mark_root()
+        return page.revisions
+
+    def _history_entries(
+        self, start: str, filename: FullPath | None, stop_at: str | None, *, limit: int
+    ) -> Iterator[FileHistoryEntry]:
+        output = self.git(
+            "log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s", "-z",
+            None if stop_at else f"-{limit}",
+            start, f"^{stop_at}^@" if stop_at else None,
+            *(("--follow", "--name-status", "--", filename) if filename else ())
         )
+        return parse_file_history_log(output)
 
-    def _fetch_info_for_commit_file_path_pairs(
-        self,
-        file_path: Optional[str] = None,
-        start_commit: str = "HEAD",
-        stop_at: Optional[str] = None,
-        limit: int = 200,
-        file_cache: FileHistoryCache = file_history_cache,
-        commit_cache: CommitInfoCache = commit_info_cache,
-    ) -> list[ShortHash]:
-        """
-        Populate file-history info for a single logical file history.
 
-        The cache is filled with entries of this shape:
-
-            (short_commit_hash, file_path) -> FileHistoryInfo(
-                filename_at_commit,
-                previous_commit,
-                subject,
-                date
-            )
-
-        If `file_path` is given, it must be the full name of the file at
-        `start_commit`.  For the default `start_commit="HEAD"`, this means the
-        full HEAD filename which is usually the checked-out filename.  The
-        cache key keeps this anchor path for all entries.  In this mode,
-        `filename_at_commit` is the full historical path for that same logical
-        file at `short_commit_hash`, following renames backwards.
-
-        If `file_path` is None, the cache is filled with commit-only entries:
-
-            (short_commit_hash, None) -> FileHistoryInfo(
-                None,
-                previous_commit,
-                subject,
-                date
-            )
-
-        `previous_commit` is the next older commit in the fetched history if
-        known, or None only if the fetched log reaches the initial revision.
-        `date` is the committer date from `%ci`, normalized to the same year-month-day
-        format that `commit_subject_and_date_from_patch` returns.
-
-        If `stop_at` is given, fetch the chain from `start_commit` down to and
-        including `stop_at` (regardless of `limit`).  In this mode the
-        `file_cache` entry for `stop_at` itself is intentionally *not* written
-        — we don't have its parent in this fetch, so its `previous_commit`
-        would be a lie.  `commit_cache` is populated for every fetched commit
-        including `stop_at` (subject/date don't depend on the parent).
-
-        Returns the ordered list of short hashes that were fetched, newest to
-        oldest.  Existing callers can ignore the return value.
-
-        All hashes are short hashes.
-        """
-        RS = "%x1e"  # record separator
-        US = "%x1f"  # unit separaor
-
-        log_output = self.git(
-            "log",
-            "--topo-order",
-            f"--format={RS}%h{US}%ci{US}%s",
-            "-z",
-            None if stop_at else f"-{limit + 1}",
-            start_commit,
-            f"^{stop_at}^@" if stop_at else None,
-            *(
-                "--follow",
-                "--name-status",
-                "--",
-                file_path
-            ) if file_path else ()
-        )
-        records = parse_file_history_log(log_output)
-        pairs = pairwise(chain(records, [None]))
-        if stop_at is None:
-            pairs = take(limit, pairs)
-
-        filename = file_path
-        hashes: list[ShortHash] = []
-        for record, right in pairs:
-            assert record
-            hashes.append(record.short_hash)
-            commit_cache[record.short_hash] = CommitHistoryInfo(
-                record.subject,
-                record.date
-            )
-            if stop_at is not None and right is None:
-                # `record` is `stop_at`; we don't have its parent in this
-                # fetch, so writing `file_cache` would lie about
-                # `previous_commit`.  Leave the file-cache entry off so a
-                # subsequent `previous_commit(stop_at)` re-fetches from there.
-                break
-            file_cache[(record.short_hash, file_path)] = FileHistoryInfo(
-                filename,
-                right.short_hash if right else None
-            )
-
-            if status := record.status:
-                filename = self.to_full_path(status.from_path)
-
-        return hashes
+def same_hash(a: str, b: str) -> bool:
+    """Compare Git object IDs that may use different abbreviation lengths."""
+    return a.startswith(b) or b.startswith(a)
 
 
 def parse_file_history_log(output: str) -> Iterator[FileHistoryEntry]:

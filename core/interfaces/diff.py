@@ -63,7 +63,7 @@ from typing_extensions import TypeAlias
 from ..parse_diff import FileHeader, Hunk, HunkLine
 from ..text_helper import TextRange
 from ..types import ColNo, FullHash, LineNo, ShortPath
-from ..git_mixins.history import LogEntry
+from ..git_mixins.history import FileRevision, LogEntry
 from ..git_mixins.status import FileStatus
 T = TypeVar('T')
 Point = int
@@ -206,27 +206,43 @@ class gs_diff(GsWindowCommand):
             active_view.close()
             return
 
+        base_path = None
         cur_pos = None
         if active_view.settings().get("git_savvy.inline_diff_view"):
             if base_commit is None and target_commit is None:
                 base_commit = active_view.settings().get("git_savvy.inline_diff_view.base_commit")
                 target_commit = active_view.settings().get("git_savvy.inline_diff_view.target_commit")
+                if file_path and target_commit:
+                    file_path = active_view.settings().get("git_savvy.inline_diff_view.target_path") or file_path
+                    base_path = active_view.settings().get("git_savvy.inline_diff_view.base_path")
+                    base_commit = base_commit or self.empty_tree_oid()
                 disable_stage = base_commit or target_commit
             if in_cached_mode is None:
                 in_cached_mode = active_view.settings().get("git_savvy.inline_diff_view.in_cached_mode")
-            if _cur_pos := capture_cur_position(active_view):
-                rel_file_path = self.to_short_path(file_path)
+            shown_path = active_view.settings().get("git_savvy.inline_diff_view.target_path") or self.file_path
+            if shown_path and (_cur_pos := capture_cur_position(active_view)):
+                rel_file_path = self.to_short_path(shown_path)
                 row, col, offset = _cur_pos
                 line_no, col_no = inline_diff.translate_pos_from_diff_view_to_file(active_view, row + 1, col + 1)
                 cur_pos = ("from_file", Position(line_no - 1, col_no - 1, offset), rel_file_path)
 
         elif active_view.settings().get("git_savvy.show_file_at_commit_view"):
+            settings = active_view.settings()
+            historical_path = settings.get("git_savvy.show_file_at_commit_view.historical_filepath")
             if base_commit is None and target_commit is None:
-                target_commit = active_view.settings().get("git_savvy.show_file_at_commit_view.commit")
-                base_commit = self.previous_commit(target_commit, file_path)
+                target_commit = settings.get("git_savvy.show_file_at_commit_view.commit")
+                if file_path:
+                    file_path = historical_path if historical_path and file_path == self.file_path else (
+                        self.check_path_from_head(file_path, target_commit)
+                    )
+                    previous = self.previous_revision(FileRevision(target_commit, file_path), limit=2)
+                    base_commit = previous.commit_hash if previous else self.empty_tree_oid()
+                    base_path = previous.filename if previous else None
+                else:
+                    base_commit = self.previous_commit(target_commit) or self.empty_tree_oid()
                 disable_stage = True
-            if _cur_pos := capture_cur_position(active_view):
-                rel_file_path = self.to_short_path(file_path)
+            if (historical_path or file_path) and (_cur_pos := capture_cur_position(active_view)):
+                rel_file_path = self.to_short_path(historical_path or file_path)
                 cur_pos = ("from_file", _cur_pos, rel_file_path)
 
         elif av_fname := active_view.file_name():
@@ -239,6 +255,7 @@ class gs_diff(GsWindowCommand):
                 else:
                     cur_pos = ("from_file", _cur_pos, rel_file_path)
 
+        this_id = (repo_path, file_path, base_commit, target_commit)
         for view in self.window.views():
             if compute_identifier_for_view(view) == this_id:
                 diff_view = view
@@ -264,6 +281,7 @@ class gs_diff(GsWindowCommand):
                 "git_savvy.diff_view.in_cached_mode": bool(in_cached_mode),
                 "git_savvy.diff_view.ignore_whitespace": ignore_whitespace,
                 "git_savvy.diff_view.context_lines": context_lines,
+                "git_savvy.diff_view.base_path": base_path,
                 "git_savvy.diff_view.base_commit": base_commit,
                 "git_savvy.diff_view.target_commit": target_commit,
                 "git_savvy.diff_view.show_diffstat": show_diffstat,
@@ -322,6 +340,7 @@ class gs_diff_refresh(GsTextCommand):
         context_lines = settings.get('git_savvy.diff_view.context_lines')
 
         def run_diff() -> bytes:
+            base_path = settings.get("git_savvy.diff_view.base_path")
             return self.git(
                 "diff",
                 "--ignore-all-space" if ignore_whitespace else None,
@@ -334,6 +353,7 @@ class gs_diff_refresh(GsTextCommand):
                 target_commit,
                 "--",
                 file_path,
+                *((base_path,) if file_path and base_path and file_path != base_path else ()),
                 decode=False
             )
 
@@ -1640,7 +1660,7 @@ class gs_diff_open_hunk_on_working_dir(_GsDiffOpenFileAtHunk):
         target_commit = effective_target_commit(self.view)
         if commit_hash or target_commit:
             target_side_commit = commit_hash or self.resolve_commitish(target_commit)  # type: ignore[arg-type]
-            current_path = self.filename_at_head(full_path, target_side_commit)
+            current_path = self.guess_worktree_path(FileRevision(target_side_commit, full_path))
             line = self.find_matching_lineno_between_files(
                 (target_side_commit, full_path),
                 (None, current_path),
@@ -1673,7 +1693,7 @@ class gs_diff_open_hunk_at_target_revision(_GsDiffOpenFileAtHunk):
         if commit_hash or target_commit:
             window.run_command("gs_show_file_at_commit", {
                 "commit_hash": commit_hash or self.resolve_commitish(target_commit),  # type: ignore[arg-type]
-                "filepath": full_path,
+                "historical_filepath": full_path,
                 "position": Position(line - 1, col - 1, None),
             })
         else:

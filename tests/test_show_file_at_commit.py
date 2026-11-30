@@ -8,6 +8,7 @@ from unittesting import DeferrableTestCase
 
 from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.core.interfaces import show_file_at_commit as module
+from GitSavvy.core.git_mixins.history import FileRevision
 from GitSavvy.core.view import Position
 
 
@@ -17,41 +18,29 @@ class TestShowFileAtCommitPosition(DeferrableTestCase):
         self.cmd = module.GitCommand()
 
     def test_maps_row_using_historical_paths_and_preserves_column_and_offset(self):
-        when(self.cmd).filename_at_commit("/repo/current.py", "older").thenReturn(
-            "/repo/old.py"
-        )
-        when(self.cmd).filename_at_commit("/repo/current.py", "newer").thenReturn(
-            "/repo/new.py"
-        )
         when(self.cmd).find_matching_lineno_between_files(
             ("older", "/repo/old.py"), ("newer", "/repo/new.py"), 4
         ).thenReturn(12)
 
         position = module.map_position(
-            self.cmd, "/repo/current.py", "older", "newer", Position(3, 7, 20.5)
+            self.cmd, FileRevision("older", "/repo/old.py"), FileRevision("newer", "/repo/new.py"), Position(3, 7, 20.5)
         )
 
         self.assertEqual(position, Position(11, 7, 20.5))
-        verify(self.cmd).filename_at_commit("/repo/current.py", "older")
-        verify(self.cmd).filename_at_commit("/repo/current.py", "newer")
         verify(self.cmd).find_matching_lineno_between_files(
             ("older", "/repo/old.py"), ("newer", "/repo/new.py"), 4
         )
 
     def test_missing_position_does_not_query_git(self):
-        when(self.cmd).filename_at_commit(...).thenRaise(
-            AssertionError("Unexpected lookup")
-        )
         when(self.cmd).find_matching_lineno_between_files(...).thenRaise(
             AssertionError("Unexpected line mapping")
         )
 
         position = module.map_position(
-            self.cmd, "/repo/current.py", "older", "newer", None
+            self.cmd, FileRevision("older", "/repo/old.py"), FileRevision("newer", "/repo/new.py"), None
         )
 
         self.assertIsNone(position)
-        verify(self.cmd, times=0).filename_at_commit(...)
         verify(self.cmd, times=0).find_matching_lineno_between_files(...)
 
 
@@ -66,15 +55,14 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         settings.set("git_savvy.repo_path", sublime.packages_path())
         settings.set("git_savvy.file_path", "/repo/current.py")
         settings.set("git_savvy.show_file_at_commit_view.commit", "abc123")
+        self.target = FileRevision("abc123", "/repo/historical.py")
+        settings.set(module.HISTORICAL_FILEPATH, self.target.filename)
         self.cmd = module.GitContext.for_view(self.view)
         when(module.GitContext).for_view(self.view).thenReturn(self.cmd)
         self.queued = []
         self.events = []
         when(module).enqueue_on_worker(...).thenAnswer(
             lambda fn, *args: self.queued.append((fn, args))
-        )
-        when(self.cmd).filename_at_commit("/repo/current.py", "abc123").thenAnswer(
-            lambda *args: self.record("resolve", "/repo/historical.py")
         )
         when(self.cmd).get_file_content_at_commit(
             "/repo/historical.py", "abc123"
@@ -90,20 +78,23 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         position = Position(3, 2, 0)
         settings = self.view.settings()
         settings.set("git_savvy.show_file_at_commit_view.commit", "older")
+        settings.set(module.HISTORICAL_FILEPATH, "/repo/older.py")
 
-        module.refresh_view(self.view, "abc123", position)
+        module.refresh_view(self.view, self.target, position)
 
-        self.assertEqual(
-            settings.get("git_savvy.show_file_at_commit_view.commit"), "abc123"
-        )
-        self.assertEqual(self.events, ["resolve", "load", "render", "reset reference"])
+        self.assertEqual(module.current_revision(self.view), self.target)
+        self.assertEqual(self.events, ["load", "render", "reset reference"])
         verify(module).render(self.view, "historical content", position)
         self.assert_deferred_updates()
 
     def test_log_highlight_queues_refresh_at_the_call_site(self) -> None:
         settings = self.view.settings()
         settings.set("git_savvy.show_file_at_commit_view.commit", "older")
+        settings.set(module.HISTORICAL_FILEPATH, "/repo/older.py")
         cmd = module.gs_show_file_at_commit_open_log(self.view)
+        cmd.initial_revision = module.current_revision(self.view)
+        cmd.log_tip = FileRevision("abcdef", "/repo/topic.py")
+        when(cmd).check_path_at_older_commit(cmd.log_tip, "abc123").thenReturn(self.target.filename)
         when(cmd).to_short_hash("abc123").thenReturn("abc123")
         when(module).capture_cur_position(self.view).thenReturn(None)
 
@@ -115,15 +106,13 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         )
         verify(module.GitContext, times=0).for_view(self.view)
         self.assertEqual(self.queued, [
-            (module.refresh_view, (self.view, "abc123", None)),
+            (module.refresh_view, (self.view, self.target, None)),
         ])
         fn, args = self.queued.pop(0)
         fn(*args)
 
-        self.assertEqual(
-            settings.get("git_savvy.show_file_at_commit_view.commit"), "abc123"
-        )
-        self.assertEqual(self.events, ["resolve", "load", "render", "reset reference"])
+        self.assertEqual(module.current_revision(self.view), self.target)
+        self.assertEqual(self.events, ["load", "render", "reset reference"])
         self.assert_deferred_updates()
 
     def test_worker_refresh_runs_inline_on_worker(self):
@@ -140,7 +129,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         def refresh():
             try:
                 worker_threads.append(current_thread())
-                module.refresh_view(self.view, "abc123")
+                module.refresh_view(self.view, self.target)
                 future.set_result(len(self.queued))
             except Exception as e:
                 future.set_exception(e)
@@ -150,7 +139,8 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
 
         self.assertEqual(future.result(), 2)
         self.assertEqual(context_threads, worker_threads)
-        self.assertEqual(self.events, ["resolve", "load", "render", "reset reference"])
+        self.assertEqual(module.current_revision(self.view), self.target)
+        self.assertEqual(self.events, ["load", "render", "reset reference"])
         self.assert_deferred_updates()
 
     def test_reference_only_refresh_resets_inline_and_defers_loading(self) -> None:
@@ -160,7 +150,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         self.assertEqual(self.events, ["reset reference"])
         self.assertEqual(self.queued, [(
             module.update_reference_document,
-            (self.cmd, self.view, "abc123", "/repo/current.py")
+            (self.cmd, self.view, self.target)
         )])
 
     def test_activation_refreshes_reference_document_directly(self) -> None:
@@ -181,37 +171,38 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         self.assertEqual(self.events, [])
         self.assertEqual(self.queued, [])
 
+    def test_missing_branch_hint_reports_disappeared_branch(self) -> None:
+        branch = "refs/heads/removed"
+        module.remember_branch_hint_for(self.view, branch)
+        error = module.GitSavvyError(
+            "Could not pin branch tip", cmd=["git", "rev-parse", "--verify", "--short", branch],
+            stderr="fatal: Needed a single revision", show_panel=False
+        )
+        when(self.cmd).next_revisions(self.target, branch).thenRaise(error)
+
+        result = module.get_next_revision(self.cmd, self.view, self.target)
+
+        self.assertEqual(result, module.NextRevision(None, "The correlated branch removed is gone."))
+
     def test_reference_document_loads_previous_historical_path(self) -> None:
-        when(module).get_previous_commit(
-            self.cmd, self.view, "abc123", "/repo/current.py"
-        ).thenReturn("older")
-        when(self.cmd).filename_at_commit(
-            "/repo/current.py", "older"
-        ).thenReturn("/repo/old.py")
+        when(self.cmd).previous_revision(self.target).thenReturn(FileRevision("older", "/repo/old.py"))
         when(self.cmd).get_file_content_at_commit(
             "/repo/old.py", "older"
         ).thenReturn("previous content")
         when(self.view).set_reference_document("previous content")
 
-        module.update_reference_document(
-            self.cmd, self.view, "abc123", "/repo/current.py"
-        )
+        module.update_reference_document(self.cmd, self.view, self.target)
 
         verify(self.view).set_reference_document("previous content")
         self.assertIn(self.view, module.views_with_reference_document)
 
     def test_initial_revision_uses_empty_reference_document(self) -> None:
-        when(module).get_previous_commit(
-            self.cmd, self.view, "abc123", "/repo/current.py"
-        ).thenReturn(None)
+        when(self.cmd).previous_revision(self.target).thenReturn(None)
         when(self.view).set_reference_document("")
 
-        module.update_reference_document(
-            self.cmd, self.view, "abc123", "/repo/current.py"
-        )
+        module.update_reference_document(self.cmd, self.view, self.target)
 
         verify(self.view).set_reference_document("")
-        verify(self.cmd, times=0).filename_at_commit(...)
         verify(self.cmd, times=0).get_file_content_at_commit(...)
         self.assertIn(self.view, module.views_with_reference_document)
 
@@ -219,7 +210,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         args = (self.cmd, self.view, "abc123", "/repo/current.py")
         self.assertEqual(self.queued, [
             (module.update_commit_details, args),
-            (module.update_reference_document, args),
+            (module.update_reference_document, (self.cmd, self.view, self.target)),
         ])
 
     def record(self, event, result=None):

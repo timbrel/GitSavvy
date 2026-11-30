@@ -7,7 +7,6 @@ import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core.git_mixins.branches import Upstream
-from GitSavvy.core.git_mixins.history import FileHistoryInfo, file_history_cache
 from GitSavvy.github.commands import open_on_remote
 from GitSavvy.github.commands.open_on_remote import (
     FileUrlBranches, gs_github_open_file_in_browser, matching_lines, parse_branch_snapshot
@@ -57,9 +56,10 @@ class FileUrlTestCase(DeferrableTestCase):
         self.view.settings().set("git_savvy.show_file_at_commit_view", True)
         self.view.settings().set("git_savvy.show_file_at_commit_view.commit", commit)
         self.command.fpath = [path]
-        key = (commit, self.command.to_full_path(path))
-        file_history_cache[key] = FileHistoryInfo(self.command.to_full_path(historical_path), None)
-        self.addCleanup(file_history_cache.pop, key, None)
+        self.view.settings().set("git_savvy.file_path", self.command.to_full_path(path))
+        self.view.settings().set(
+            "git_savvy.show_file_at_commit_view.historical_filepath", self.command.to_full_path(historical_path)
+        )
 
 
 class TestGitHubFileUrls(FileUrlTestCase):
@@ -411,7 +411,7 @@ class TestFileUrlQueries(FileUrlTestCase):
 
         self.assert_url("main")
 
-    def test_historical_filename_reuses_history_cache_without_existence_query(self) -> None:
+    def test_historical_filename_reuses_shown_path_without_existence_query(self) -> None:
         self.historical_file(self.published, "renamed.md", "file.md")
         when(self.command).git(
             "branch", None, "-r", "--contains", self.published
