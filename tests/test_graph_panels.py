@@ -90,23 +90,32 @@ class TestGraphBranchInput(DeferrableTestCase):
         verify(panels, times=0).enqueue_on_ui(...)
 
     @p.expand([("ctrl",), ("primary",)])
-    def test_modifier_enter_keeps_the_same_row_selected(self, modifier: str) -> None:
-        self.select("refs/heads/main", modifier)
+    def test_modifier_enter_changes_the_checkmark_without_moving_rows(self, modifier: str) -> None:
+        ref = "refs/heads/main"
+        handler = self.handler()
+        opening_order = list(handler.refs)
+        row = opening_order.index(ref)
+        for checkmark in (True, False, True):
+            handler.confirm(ref, {"modifier_keys": {modifier: True}})
+            self.command.run(None, branch=ref)
+            handler = self.command.input({"reopen": True})
+            items, selected_index = handler.list_items()
+            self.assertEqual([item.value for item in items], opening_order)
+            self.assertEqual(selected_index, row)
+            self.assertEqual(items[row].text.startswith("✓"), checkmark)
 
-        verify(self.view).run_command("gs_log_graph_edit_branches", {"selected_index": 0})
+        verify(self.window, times=3).run_command("show_overlay", {
+            "overlay": "command_palette", "command": "gs_log_graph_edit_branches", "args": {"reopen": True}
+        })
+        verify(self.command, times=1).get_branches()
+        self.assertEqual(self.handler().refs[0], ref)
 
-    @p.expand([
-        (["main", "topic"], "refs/heads/topic", 2),
-        (["main"], "refs/heads/main", 2),
-        (["main@{1}"], "main@{1}", 0)
-    ])
-    def test_unselect_keeps_focus_on_the_moved_item(
-        self, selected: list[str], ref: str, index: int
-    ) -> None:
-        self.set_selected(selected)
-        self.select(ref, "ctrl")
-
-        verify(self.view).run_command("gs_log_graph_edit_branches", {"selected_index": index})
+    def test_removing_a_revision_keeps_it_available_until_the_picker_closes(self) -> None:
+        self.set_selected(["main@{1}"])
+        self.select("main@{1}", "ctrl")
+        items, row = self.command.input({"reopen": True}).list_items()
+        self.assertEqual(items[row].text, "main@{1}")
+        self.assertNotIn("main@{1}", self.handler().refs)
 
     def test_unselect_keeps_a_shared_upstream(self) -> None:
         self.set_selected(["main", "topic"])
@@ -212,13 +221,12 @@ class TestGraphBranchInput(DeferrableTestCase):
 
     def test_head_can_be_selected_alongside_branches_and_removed_independently(self) -> None:
         self.set_selected(["topic"])
-        self.select("HEAD", "ctrl")
+        self.select("HEAD")
 
         self.assertEqual(self.selected(), ["refs/heads/topic", "HEAD"])
         self.assertEqual(self.handler().refs[:2], ["HEAD", "refs/heads/topic"])
         self.assertEqual(self.handler().refs.count("HEAD"), 1)
         self.assertEqual(self.upstreams(), ["refs/remotes/origin/main"])
-        verify(self.view).run_command("gs_log_graph_edit_branches", {"selected_index": 0})
 
         self.select("HEAD")
         self.assertEqual(self.selected(), ["refs/heads/topic"])
@@ -579,6 +587,23 @@ class TestGraphInputPalettes(DeferrableTestCase):
 
         self.window.run_command("select")
         yield lambda: self.view.settings().get(f"git_savvy.log_graph_view.{setting}") == [value]
+
+    def test_branch_palette_reopens_on_the_toggled_row(self):
+        class CtrlEnterHandler(panels.GraphBranchesInputHandler):
+            def confirm(self, value, event):
+                super().confirm(value, {"modifier_keys": {"ctrl": True}})
+
+        when(panels).GraphBranchesInputHandler(...).thenAnswer(CtrlEnterHandler)
+        when(panels.gs_log_graph_edit_branches).get_branches().thenReturn([branch("a"), branch("b")])
+        self.view.run_command("gs_log_graph_edit_branches", {"selected_index": 1})
+        yield lambda: bool(self.previews)
+        self.assertEqual(self.previews[-1], "refs/heads/b")
+
+        self.previews.clear()
+        self.window.run_command("select")
+        yield lambda: bool(self.previews) and self.view.settings().get("git_savvy.log_graph_view.branches")
+        self.assertEqual(self.previews[-1], "refs/heads/b")
+        verify(panels.gs_log_graph_edit_branches, times=1).get_branches()
 
 
 def branch(

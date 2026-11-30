@@ -25,23 +25,18 @@ class gs_log_graph_edit_branches(TextCommand, GitCommand):
 
     def run(
         self, edit: sublime.Edit, branch: str | None = None,
-        selected_index: int = 0, action: str = "toggle_choice", keep_all_mode: bool = False
+        selected_index: int = 0, action: str = "toggle_choice", keep_all_mode: bool = False,
+        reopen: bool = False
     ) -> None:
         view = self.view
         if branch is None:
-            window = view.window()
-            assert window
-            window.run_command("show_overlay", {
-                "overlay": "command_palette",
-                "command": "gs_log_graph_edit_branches",
-                "args": {"selected_index": selected_index}
-            })
+            self.show_picker({"selected_index": selected_index})
             return
 
         handler, self._input_handler = self._input_handler, None
         if handler is None:
             handler = GraphBranchesInputHandler(self)
-            handler.list_items()
+            handler.load_refs()
         branch = handler.resolve_branch(branch)
         settings = view.settings()
         choices = handler.choices
@@ -70,9 +65,19 @@ class gs_log_graph_edit_branches(TextCommand, GitCommand):
         settings.set("git_savvy.log_graph_view.overview", False)
         view.run_command("gs_log_graph_refresh", {"assume_complete_redraw": True})
         if handler.keep_open:
-            next_refs = handler.ordered_refs(choices)
-            enqueue_on_ui(view.run_command, "gs_log_graph_edit_branches", {
-                "selected_index": next_refs.index(branch) if branch in next_refs else 0
+            handler.keep_open = False
+            handler.choices = choices
+            handler.subset = subset
+            handler.selected_index = handler.refs.index(branch)
+            self._input_handler = handler
+            enqueue_on_ui(self.show_picker, {"reopen": True})
+
+    def show_picker(self, args: dict) -> None:
+        if window := self.view.window():
+            window.run_command("show_overlay", {
+                "overlay": "command_palette",
+                "command": "gs_log_graph_edit_branches",
+                "args": args
             })
 
     def is_enabled(self) -> bool:
@@ -83,7 +88,8 @@ class gs_log_graph_edit_branches(TextCommand, GitCommand):
 
     def input(self, args: dict) -> GraphBranchesInputHandler | None:
         if "branch" not in args:
-            self._input_handler = GraphBranchesInputHandler(self, args.get("selected_index", 0))
+            if not args.get("reopen") or self._input_handler is None:
+                self._input_handler = GraphBranchesInputHandler(self, args.get("selected_index", 0))
             return self._input_handler
         return None
 
@@ -228,6 +234,15 @@ class GraphBranchesInputHandler(ListInputHandler):
         return "branch"
 
     def list_items(self) -> tuple[list[sublime.ListInputItem], int]:
+        if not self.refs:
+            self.load_refs()
+        upstreams = self.upstreams_for(self.subset)
+        items = [self.branch_item(ref, upstreams) for ref in self.refs]
+        if not items:
+            items.append(sublime.ListInputItem("There are no branches available.", None))
+        return items, self.selected_index
+
+    def load_refs(self) -> None:
         branches = sorted(
             self.command.get_branches(),
             key=lambda b: (-b.committerdate, b.canonical_name, b.is_remote)
@@ -243,11 +258,6 @@ class GraphBranchesInputHandler(ListInputHandler):
             ]
         ))
         self.refs = self.ordered_refs(self.choices)
-        upstreams = self.upstreams_for(self.subset)
-        items = [self.branch_item(ref, upstreams) for ref in self.refs]
-        if not items:
-            items.append(sublime.ListInputItem("There are no branches available.", None))
-        return items, self.selected_index
 
     def preview(self, value: str | None) -> str:
         action = "remove" if value in self.choices else "add"
