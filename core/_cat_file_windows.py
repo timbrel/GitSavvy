@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Protocol, cast
 
-from .utils import STARTUPINFO
+from .utils import GIT_CREATIONFLAGS, STARTUPINFO
 
 
 # This module is imported only by the Windows reader. Keep its platform APIs
@@ -59,7 +59,7 @@ class OwnedProcess:
             proc = subprocess.Popen(
                 command, cwd=repo, env=environ, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=STARTUPINFO,
-                creationflags=CREATE_SUSPENDED  # no descendants before assignment
+                creationflags=CREATE_SUSPENDED | GIT_CREATIONFLAGS  # no descendants before assignment
             )
             self.proc = proc
 

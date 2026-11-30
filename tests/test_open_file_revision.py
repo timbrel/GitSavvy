@@ -2,7 +2,6 @@ from concurrent.futures import Future
 import os
 from pathlib import Path
 from threading import current_thread
-from time import monotonic
 
 import sublime
 from unittesting import DeferrableTestCase
@@ -59,15 +58,22 @@ class TestWaitingView(DeferrableTestCase):
         self.ticks = []
         self.ui_turns = []
 
+        self.events = []
+
+        def timeout_expired(futures, timeout):
+            self.events.append("wait")
+            return set(), set(futures)
+
+        when(module).wait([self.future], timeout=module.OPEN_BUDGET).thenAnswer(timeout_expired)
+
         def start(*args):
-            self.started = monotonic()
             sublime.set_timeout(lambda: self.ui_turns.append("yield"))
             return self.future
 
         new_buffer = module.new_revision_buffer
 
         def create(*args):
-            self.time_before_creation = monotonic() - self.started
+            self.events.append("create")
             return new_buffer(*args)
 
         when(module).run_as_abortable_future(...).thenAnswer(start)
@@ -82,7 +88,7 @@ class TestWaitingView(DeferrableTestCase):
         self.addCleanup(self.view.close)
 
     def test_blocks_main_before_creating_any_view(self):
-        self.assertGreaterEqual(self.time_before_creation, module.OPEN_BUDGET)
+        self.assertEqual(self.events, ["wait", "create"])
         self.assertEqual(self.ui_turns, [])
         self.assertTrue(self.view.settings().get("git_savvy.loading_revision_view"))
 

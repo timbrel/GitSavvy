@@ -25,7 +25,7 @@ from .git_future import current_git_cancellation
 from .settings import ProjectSettings, SettingsMixin
 from .utils import (
     try_kill_proc, paths_upwards, proc_has_been_aborted_by_user,
-    proc_has_been_killed, resolve_path, STARTUPINFO
+    proc_has_been_killed, resolve_path, STARTUPINFO, GIT_CREATIONFLAGS
 )
 from GitSavvy.core import store
 from GitSavvy.core.fns import consume, filter_, pairwise
@@ -235,13 +235,13 @@ def which_git():
     return shutil.which("git")
 
 
-def git_version_from_path(git_path):
-    # type: (str) -> Tuple[int, int, int]
+def git_version_from_path(git_path: str) -> tuple[int, int, int]:
     try:
         stdout = subprocess.check_output(
             [git_path, "--version"],
             stderr=subprocess.PIPE,
-            startupinfo=STARTUPINFO
+            startupinfo=STARTUPINFO,
+            creationflags=GIT_CREATIONFLAGS
         ).decode()
     except Exception as exc:
         print(
@@ -344,12 +344,9 @@ class _GitCommand(SettingsMixin):
         p = None
         command_log_execution_id = None
         environ = self._git_environment(window, custom_environ)
-        popen_kwargs: Dict[str, Any] = {"startupinfo": STARTUPINFO}
-        if os.name != "nt":
-            popen_kwargs["start_new_session"] = True
         if not just_the_proc:
             _worker_occupancy.git_enter(working_dir or "", git_cmd or "")
-        start = time.time()
+        start = time.perf_counter()
         try:
             p = subprocess.Popen(
                 command,
@@ -358,14 +355,16 @@ class _GitCommand(SettingsMixin):
                 stderr=subprocess.PIPE,
                 cwd=working_dir,
                 env=environ,
-                **popen_kwargs
+                startupinfo=STARTUPINFO,
+                creationflags=GIT_CREATIONFLAGS,
+                start_new_session=os.name != "nt"
             )
 
             if cancellation:
                 cancellation.track(p)
             command_log.prepare_panel(window)
             command_log_execution_id = command_log.start_command(
-                working_dir, command_str, p, show_spinner=show_spinner
+                working_dir, command_str, p, started_at=start, show_spinner=show_spinner
             )
 
             if just_the_proc:
@@ -432,12 +431,12 @@ class _GitCommand(SettingsMixin):
             if cancellation and p:
                 cancellation.forget(p)
             if not just_the_proc:
-                end = time.time()
+                end = time.perf_counter()
                 _worker_occupancy.git_exit()
                 debug.log_git(final_args, working_dir, stdin, stdout, stderr, end - start)
                 aborted = proc_has_been_aborted_by_user(p) if p else False
                 if command_log_execution_id is not None:
-                    command_log.finish_command(command_log_execution_id, aborted)
+                    command_log.finish_command(command_log_execution_id, aborted, finished_at=end)
                 if log:
                     output_panel.finish_abortable_command(panel, p)
                     output_panel.append_done_message(

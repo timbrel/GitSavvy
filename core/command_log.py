@@ -122,12 +122,14 @@ def start_command(
     command: str,
     proc: subprocess.Popen,
     *,
+    started_at: Optional[float] = None,
     show_spinner: bool = False
 ) -> int:
     execution_id = next(_next_execution_id)
     actual_working_dir = os.path.abspath(os.fspath(working_dir))
     with _lock:
-        started_at = time.monotonic()
+        if started_at is None:
+            started_at = time.perf_counter()
         _commands.start(
             execution_id,
             actual_working_dir,
@@ -156,9 +158,10 @@ def finish_when_process_exits(
     ).start()
 
 
-def finish_command(execution_id: int, aborted: bool) -> None:
+def finish_command(execution_id: int, aborted: bool, *, finished_at: Optional[float] = None) -> None:
+    if finished_at is None:
+        finished_at = time.perf_counter()
     with _lock:
-        finished_at = time.monotonic()
         _commands.finish(execution_id, finished_at, aborted)
         if _has_visible_panel:
             _request_redraw(finished_at)
@@ -199,7 +202,7 @@ def panel_visibility_changed() -> None:
     with _lock:
         _has_visible_panel = bool(visible_panels)
         if visible_panels:
-            _request_redraw(time.monotonic())
+            _request_redraw(time.perf_counter())
         else:
             _pending_render = None
 
@@ -292,7 +295,7 @@ def _render() -> None:
             return
         commands = list(_commands.commands.values())
 
-    now = time.monotonic()
+    now = time.perf_counter()
     text, annotations = render_commands(commands, now)
     previous_text, previous_annotations = _last_render
     for panel in visible_panels:
@@ -363,7 +366,7 @@ def _request_redraw(due_at: float) -> None:
     _pending_render = PendingRender(due_at, token)
     sublime.set_timeout(
         partial(_redraw, token),
-        max(0, math.ceil((due_at - time.monotonic()) * 1000))
+        max(0, math.ceil((due_at - time.perf_counter()) * 1000))
     )
 
 

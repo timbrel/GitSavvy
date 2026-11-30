@@ -280,7 +280,7 @@ class TestCommandLog(DeferrableTestCase):
         when(command_log)._draw_abort_annotations(...)
 
         for now in (1.1, 1.2, 1.2):
-            when(command_log.time).monotonic().thenReturn(now)
+            when(command_log.time).perf_counter().thenReturn(now)
             command_log._render()
             expected, _ = command_log.render_commands(log.commands.values(), now)
             self.assertEqual(panel.text, expected)
@@ -326,7 +326,7 @@ class TestCommandLogRendering(DeferrableTestCase):
         self.window = Window(1, Panel())
         self.windows = [self.window]
         self.render = command_log.render_commands
-        when(command_log.time).monotonic().thenAnswer(lambda: self.now)
+        when(command_log.time).perf_counter().thenAnswer(lambda: self.now)
         when(command_log.sublime).windows().thenAnswer(lambda: self.windows)
         when(command_log.sublime).set_timeout(...).thenAnswer(self.schedule)
         when(command_log).render_commands(...).thenAnswer(self.record_render)
