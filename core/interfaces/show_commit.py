@@ -1,3 +1,4 @@
+from __future__ import annotations
 import re
 from webbrowser import open as open_in_browser
 
@@ -11,11 +12,12 @@ from . import log_graph_rebase_actions
 from . import show_commit_info
 from . import show_file_at_commit
 from ..fns import filter_, flatten, unique
+from .. import history_navigation as nav
 from ..git_command import GitCommand
 from ..parse_diff import SplittedDiff
 from ..runtime import ensure_on_ui, enqueue_on_worker
 from ..text_helper import TextRange
-from ..types import FullPath, ShortHash
+from ..types import FullHash, FullPath, ShortHash
 from ..caches import Cache, cached_until_focus_switch
 from ..utils import flash, flash_regions, focus_view
 from ..view import create_scratch_view, replace_view_content
@@ -59,7 +61,8 @@ def compute_identifier_for_view(view):
 
 class gs_show_commit(GsWindowCommand):
 
-    def run(self, commit_hash):
+    def run(self, commit_hash: FullHash | ShortHash, branch_hint: str | None = None) -> None:
+        origin = self.window.active_view()
         repo_path = self.repo_path
         if commit_hash in {"", "HEAD"}:
             commit_hash = self.resolve("HEAD", short=True)
@@ -72,6 +75,7 @@ class gs_show_commit(GsWindowCommand):
         )
         for view in self.window.views():
             if compute_identifier_for_view(view) == this_id:
+                nav.inherit_navigation(origin, view, commit_hash, branch=branch_hint)
                 focus_view(view)
                 break
         else:
@@ -89,6 +93,7 @@ class gs_show_commit(GsWindowCommand):
                 "result_base_dir": repo_path,
             })
 
+            nav.inherit_navigation(origin, view, commit_hash, branch=branch_hint)
             view.run_command("gs_show_commit_refresh")
             interface_util.handle_vintageous(view)
 
@@ -306,8 +311,7 @@ class gs_show_commit_toggle_setting(TextCommand):
 
 
 class gs_show_commit_open_previous_commit(GsTextCommand):
-    def run(self, edit):
-        # type: (...) -> None
+    def run(self, edit: sublime.Edit) -> None:
         view = self.view
         window = view.window()
         if window:
@@ -323,10 +327,10 @@ class gs_show_commit_open_previous_commit(GsTextCommand):
 
         if file_path:
             revision = show_file_at_commit.revision_for_worktree_path(self, commit_hash, file_path)
-            previous = show_file_at_commit.get_previous_revision(view, revision, self.previous_revision)
+            previous = nav.history_for(view).previous_revision(revision)
             previous_commit = previous.commit_hash if previous else None
         else:
-            previous_commit = show_file_at_commit.get_previous_commit(self, view, commit_hash)
+            previous_commit = nav.history_for(view).previous_commit(commit_hash)
         if not previous_commit:
             flash(view, "No older commit found.")
             return
@@ -355,10 +359,10 @@ class gs_show_commit_open_next_commit(GsTextCommand):
         commit_hash: ShortHash = settings.get("git_savvy.show_commit_view.commit")
         if file_path:
             revision = show_file_at_commit.revision_for_worktree_path(self, commit_hash, file_path)
-            following, error = show_file_at_commit.get_next_revision(self, view, revision)
+            following, error = nav.history_for(view).next_revision(revision)
             commit = following.commit_hash if following else None
         else:
-            commit, error = show_file_at_commit.get_next_commit(self, view, commit_hash)
+            commit, error = nav.history_for(view).next_commit(commit_hash)
         if error:
             flash(view, error)
             return

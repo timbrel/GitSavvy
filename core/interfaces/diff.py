@@ -63,7 +63,9 @@ from typing_extensions import TypeAlias
 from ..parse_diff import FileHeader, Hunk, HunkLine
 from ..text_helper import TextRange
 from ..types import ColNo, FullHash, LineNo, ShortPath
-from ..git_mixins.history import FileRevision, LogEntry
+from ..file_history import FileRevision
+from ..history_navigation import history_for, inherit_navigation
+from ..git_mixins.history import LogEntry
 from ..git_mixins.status import FileStatus
 T = TypeVar('T')
 Point = int
@@ -232,14 +234,17 @@ class gs_diff(GsWindowCommand):
             if base_commit is None and target_commit is None:
                 target_commit = settings.get("git_savvy.show_file_at_commit_view.commit")
                 if file_path:
+                    worktree_path = file_path
                     file_path = historical_path if historical_path and file_path == self.file_path else (
                         self.check_path_from_head(file_path, target_commit)
                     )
-                    previous = self.previous_revision(FileRevision(target_commit, file_path), limit=2)
+                    previous = history_for(active_view).previous_revision(
+                        FileRevision(target_commit, file_path), worktree_path=worktree_path
+                    )
                     base_commit = previous.commit_hash if previous else self.empty_tree_oid()
                     base_path = previous.filename if previous else None
                 else:
-                    base_commit = self.previous_commit(target_commit) or self.empty_tree_oid()
+                    base_commit = history_for(active_view).previous_commit(target_commit) or self.empty_tree_oid()
                 disable_stage = True
             if (historical_path or file_path) and (_cur_pos := capture_cur_position(active_view)):
                 rel_file_path = self.to_short_path(historical_path or file_path)
@@ -294,6 +299,9 @@ class gs_diff(GsWindowCommand):
                 "result_base_dir": repo_path,
             })
             interface_util.handle_vintageous(diff_view)
+
+        if base_commit or target_commit:
+            inherit_navigation(active_view, diff_view)
 
         # Assume diffing a single file is very fast and do it
         # sync because it looks better.

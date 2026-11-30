@@ -130,14 +130,18 @@ class TestCatFileDescendants(TestCase):
     def test_plugin_unloaded_reaps_descendant_and_runs_remaining_cleanup(self, stdout: bool, fail: bool) -> None:
         if "sublime" not in sys.modules:
             self.skipTest("Sublime plugin-unload integration runs in the editor test suite")
-        from GitSavvy.core import app_state, git_activity, theme_generator, worker_occupancy
+        from GitSavvy.core import (
+            _history_pages, app_state, git_activity, history_navigation, theme_generator, worker_occupancy
+        )
         from GitSavvy.core.commands import context_menu
         from GitSavvy.github import ci_status
 
         calls = []
         for module, name in (
-            (worker_occupancy, "on_plugin_unload"), (git_activity, "shutdown"), (ci_status, "stop"),
-            (context_menu, "stop_context_menu_watcher"), (theme_generator, "stop_watchers"),
+            (history_navigation, "shutdown_navigation"), (_history_pages, "shutdown"),
+            (worker_occupancy, "on_plugin_unload"),
+            (git_activity, "shutdown"), (ci_status, "stop"), (context_menu, "stop_context_menu_watcher"),
+            (theme_generator, "stop_watchers"),
             (theme_generator, "shutdown_executor"), (app_state, "save")
         ):
             getattr(when(module), name)().thenAnswer(lambda name=name: calls.append(name))
@@ -161,8 +165,10 @@ class TestCatFileDescendants(TestCase):
                 namespace["plugin_unloaded"]()
         else:
             namespace["plugin_unloaded"]()
-        self.assertEqual(["on_plugin_unload", "shutdown", "stop", "stop_context_menu_watcher",
-                          "stop_watchers", "shutdown_executor", "save"], calls)
+        self.assertEqual(calls, [
+            "shutdown_navigation", "shutdown", "on_plugin_unload", "shutdown", "stop",
+            "stop_context_menu_watcher", "stop_watchers", "shutdown_executor", "save"
+        ])
         self.assertTrue(all(future.done() for future in futures))
         self.assertTrue(descendant.exited())
         self.assertFalse(reader.thread.is_alive())

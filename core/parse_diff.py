@@ -122,6 +122,7 @@ class SplittedDiff(NamedTuple):
         return commit_header.commit_hash() if commit_header else None
 
 
+HEADER_FROM_FILE_RE = re.compile(r'^--- a/(.+?)\t?$', re.M)
 HEADER_TO_FILE_RE = re.compile(r'\+\+\+ b/(.+?)\t?$')
 
 
@@ -134,6 +135,10 @@ class CommitHeader(TextRange):
 
 
 class FileHeader(TextRange):
+    def from_filename(self) -> ShortPath | None:
+        match = HEADER_FROM_FILE_RE.search(self.text)
+        return ShortPath(match.group(1)) if match else None
+
     def to_filename(self) -> ShortPath | None:
         match = HEADER_TO_FILE_RE.search(self.text)
         if not match:

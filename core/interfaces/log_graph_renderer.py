@@ -650,6 +650,8 @@ class gs_log_graph_refresh(GsTextCommand):
                 if "/" not in d or d[d.index("/") + 1:] not in decoration_parts_
             )
 
+        drawn_branch_tips: dict[str, str] = {}
+
         def format_line(line: Union[str, GraphLine]) -> str:
             nonlocal awaiting_head_commit, short_hash_length
             if isinstance(line, str):
@@ -658,6 +660,8 @@ class gs_log_graph_refresh(GsTextCommand):
                 return line
 
             hash, decoration, subject, info, parents = line
+            if decoration and (branch := branch_from_decoration(decoration)):
+                drawn_branch_tips[hash.rsplit(" ", 1)[-1]] = branch
             if parents:
                 hash = hash.replace("*", DEFAULT_NODE_CHAR, 1)
             else:
@@ -898,6 +902,7 @@ class gs_log_graph_refresh(GsTextCommand):
                     enqueue_on_worker(call_again)
                     return
 
+            settings.set("git_savvy.log_graph_view.drawn_branch_tips", drawn_branch_tips)
             if painter_state == 'initial':
                 # If we still did not navigate the symbol is either
                 # gone, or happens to be after the fold of fresh
@@ -1031,6 +1036,20 @@ class gs_log_graph_refresh(GsTextCommand):
             args += ["--"] + paths
 
         return args
+
+
+def branch_from_decoration(decoration: str) -> str | None:
+    # Use Git's %D field, not the rendered line: a subject can start with
+    # parentheses, and the renderer adds worktree and reflog decorations.
+    names = decoration.split(", ")
+    if names[0].startswith("HEAD -> "):
+        return names[0][8:]
+    if names[0] == "HEAD":
+        return "HEAD"
+    for name in reversed(names):
+        if not name.startswith(("tag: ", "refs/")) and name not in ("grafted", "replaced"):
+            return name
+    return None
 
 
 def make_worktree_branch_marker(branches: set[str]) -> Optional[Callable[[str], str]]:

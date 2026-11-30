@@ -7,8 +7,9 @@ import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.tests.mockito import unstub, verify, when
+from GitSavvy.core import history_navigation as nav
 from GitSavvy.core.interfaces import show_file_at_commit as module
-from GitSavvy.core.git_mixins.history import FileRevision
+from GitSavvy.core.file_history import FileRevision
 from GitSavvy.core.view import Position
 
 
@@ -173,19 +174,57 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
 
     def test_missing_branch_hint_reports_disappeared_branch(self) -> None:
         branch = "refs/heads/removed"
-        module.remember_branch_hint_for(self.view, branch)
+        nav.anchor_on_branch(self.view, branch, self.target.commit_hash)
         error = module.GitSavvyError(
             "Could not pin branch tip", cmd=["git", "rev-parse", "--verify", "--short", branch],
             stderr="fatal: Needed a single revision", show_panel=False
         )
-        when(self.cmd).next_revisions(self.target, branch).thenRaise(error)
+        history = nav.history_for(self.view)
+        when(self.cmd).resolve(branch, on_error="suppress_panel").thenRaise(error)
 
-        result = module.get_next_revision(self.cmd, self.view, self.target)
+        result = history.next_revision(self.target)
 
         self.assertEqual(result, module.NextRevision(None, "The correlated branch removed is gone."))
 
+    def test_n_consumes_preloaded_walk_anchored_before_the_line_jump(self):
+        self.view.settings().set(nav.BRANCH_ANCHOR, "opening-commit")
+        newer = FileRevision("newer", self.target.filename)
+        branch = "refs/heads/pr"
+        when(self.cmd).get_branch_hint_for_commit("opening-commit").thenReturn(branch)
+        history = nav.history_for(self.view)
+        when(self.cmd).resolve(branch, on_error="suppress_panel").thenReturn(newer.commit_hash)
+        when(self.cmd).next_revisions_at_tip(self.target, newer.commit_hash).thenReturn({self.target: newer})
+        cmd = module.gs_show_file_at_commit_open_next_commit(self.view)
+        navigations = []
+        when(cmd).navigate(...).thenAnswer(lambda *args: navigations.append(args))
+
+        history.warm_branch()
+        history.request_next_revision(self.target)
+        cmd.run(None)
+        yield lambda: navigations
+
+        self.assertEqual(navigations, [(self.target, module.NextRevision(newer))])
+
+        verify(self.cmd, times=1).get_branch_hint_for_commit(...)
+        verify(self.cmd, times=1).next_revisions_at_tip(...)
+
+    def test_delayed_next_does_not_navigate_a_different_displayed_revision(self) -> None:
+        callbacks = []
+        history = nav.history_for(self.view)
+        when(history).request_next_revision(...).thenAnswer(lambda rev, done: callbacks.append(done))
+        cmd = module.gs_show_file_at_commit_open_next_commit(self.view)
+        when(cmd).navigate(...)
+
+        cmd.run(None)
+        self.view.settings().set(module.HISTORICAL_FILEPATH, "/repo/another.py")
+        finish, = callbacks
+        finish(module.NextRevision(FileRevision("newer", self.target.filename)))
+
+        verify(cmd, times=0).navigate(...)
+
     def test_reference_document_loads_previous_historical_path(self) -> None:
-        when(self.cmd).previous_revision(self.target).thenReturn(FileRevision("older", "/repo/old.py"))
+        older = FileRevision("older", "/repo/old.py")
+        when(nav.history_for(self.view)).previous_revision(self.target).thenReturn(older)
         when(self.cmd).get_file_content_at_commit(
             "/repo/old.py", "older"
         ).thenReturn("previous content")
@@ -197,7 +236,7 @@ class TestShowFileAtCommitRefresh(DeferrableTestCase):
         self.assertIn(self.view, module.views_with_reference_document)
 
     def test_initial_revision_uses_empty_reference_document(self) -> None:
-        when(self.cmd).previous_revision(self.target).thenReturn(None)
+        when(nav.history_for(self.view)).previous_revision(self.target).thenReturn(None)
         when(self.view).set_reference_document("")
 
         module.update_reference_document(self.cmd, self.view, self.target)

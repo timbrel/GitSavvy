@@ -16,6 +16,7 @@ from . import show_commit_info
 from .log_graph_helper import (
 
     FIND_COMMIT_HASH,
+    commit_hash_from_dot,
     extract_commit_hash,
     extract_commit_hash_span,
     GRAPH_HEIGHT,
@@ -24,6 +25,7 @@ from ..commands.log import gs_log
 from ..base_commands import GsTextCommand, GsWindowCommand
 from ..fns import pairwise, take
 from ..git_command import GitCommand
+from ..git_mixins.branches import Branch
 from ..text_helper import Region, line_from_pt
 from ..runtime import (
     enqueue_on_ui,
@@ -782,9 +784,8 @@ class gs_log_graph_toggle_all_setting(GsTextCommand):
         self.view.run_command("gs_log_graph_refresh")
 
 
-class gs_log_graph_open_commit(TextCommand):
-    def run(self, edit):
-        # type: (...) -> None
+class gs_log_graph_open_commit(GsTextCommand):
+    def run(self, edit) -> None:
         window = self.view.window()
         if not window:
             return
@@ -797,7 +798,62 @@ class gs_log_graph_open_commit(TextCommand):
         if not commit_hash:
             return
 
-        window.run_command("gs_show_commit", {"commit_hash": commit_hash})
+        dot = walk.dot_from_line(self.view, line)
+        window.run_command("gs_show_commit", {"commit_hash": commit_hash, "branch_hint": self.branch_hint(dot)})
+
+    def branch_hint(self, dot: walk.Char | None) -> str | None:
+        branches = self.current_state().get("branches", [])
+        if hint := self.scoped_branch_hint(branches):
+            return hint
+
+        tips = self.view.settings().get("git_savvy.log_graph_view.drawn_branch_tips")
+        if not tips or dot is None:
+            return None
+        for distance in range(100):
+            if line_from_pt(self.view, dot.pt).text.startswith(".. "):
+                # Wide graph art was elided. The dot's own decoration is
+                # meaningful, but its column says nothing about its lane.
+                if distance:
+                    return None
+                break
+            children = walk.dots_after_dot(dot, forward=False)
+            child = next(children, None)
+            if child is None:
+                break
+            if next(children, None) is not None:
+                return None
+            dot = child
+        else:
+            return None  # The lane continues beyond our lookup budget.
+
+        hint = tips.get(commit_hash_from_dot(self.view, dot))
+        for branch in branches:
+            if branch.canonical_name == hint:
+                return full_branch_ref(branch)
+        return hint
+
+    def scoped_branch_hint(self, branches: Sequence[Branch]) -> str | None:
+        settings = self.view.settings()
+        filters = settings.get("git_savvy.log_graph_view.filters")
+        if (
+            settings.get("git_savvy.log_graph_view.overview")
+            or settings.get("git_savvy.log_graph_view.all_branches")
+            or (filters and settings.get("git_savvy.log_graph_view.apply_filters"))
+        ):
+            return None
+        # A lane alone does not identify a branch. Only trust a single tip
+        # we already recognize; the graph may also contain revision ranges.
+        tips = set(settings.get("git_savvy.log_graph_view.branches") or [])
+        if tips:
+            tips.update(settings.get("git_savvy.log_graph_view.branch_upstreams") or [])
+        for branch in branches:
+            if tips == {branch.canonical_name} or (not tips and branch.active):
+                return full_branch_ref(branch)
+        return None
+
+
+def full_branch_ref(branch: Branch) -> str:
+    return ("refs/remotes/" if branch.is_remote else "refs/heads/") + branch.canonical_name
 
 
 PANEL_JUST_LOST_FOCUS = False

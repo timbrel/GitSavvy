@@ -8,6 +8,7 @@ import sublime
 
 from . import diff
 from . import inline_diff
+from ..history_navigation import inherit_navigation
 from ..commands.navigate import GsNavigateBase
 from ..fns import filter_, pairwise
 from GitSavvy.core.base_commands import GsTextCommand, GsWindowCommand
@@ -226,6 +227,7 @@ def line_on_point(view, pt):
 class gs_open_line_history(GsWindowCommand):
     def run(self, repo_path, file_path, ranges, commit=None):
         # type: (str, str, List[LineRange], str) -> None
+        origin = self.window.active_view()
         rel_file_path = os.path.relpath(file_path, repo_path)
         title = ''.join(
             [
@@ -249,6 +251,8 @@ class gs_open_line_history(GsWindowCommand):
                 "result_base_dir": repo_path,
             }
         )
+
+        inherit_navigation(origin, view, commit)
 
         def render():
             normalized_short_filename = rel_file_path.replace('\\', '/')

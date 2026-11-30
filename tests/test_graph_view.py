@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 
 import sublime
 
@@ -9,11 +10,13 @@ from GitSavvy.tests.mockito import spy2, unstub, verify, when
 from GitSavvy.core import app_state, store
 from GitSavvy.core.interfaces.log_graph import (
 
+    gs_log_graph_open_commit,
     navigate_to_symbol,
     GitCommand
 )
 from GitSavvy.core.interfaces.log_graph_helper import extract_commit_hash
-from GitSavvy.core.interfaces.log_graph_renderer import gs_log_graph_refresh
+from GitSavvy.core.interfaces.log_graph_walk import Char
+from GitSavvy.core.interfaces.log_graph_renderer import branch_from_decoration, gs_log_graph_refresh
 from GitSavvy.core.interfaces.show_commit_info import gs_show_commit_info
 from GitSavvy.core.git_mixins.status import WorkingDirState
 from GitSavvy.core.settings import app_settings
@@ -37,6 +40,87 @@ THIS_DIRNAME = os.path.dirname(os.path.realpath(__file__))
 COMMIT_1 = 'This is commit fec0aca'
 COMMIT_2 = 'This is commit f461ea1'
 CLEAN_WORKING_DIR = WorkingDirState([], [], [], [])
+
+
+class TestGraphBranchHint(DeferrableTestCase):
+    def test_git_decorations_supply_branch_tips_or_head_but_not_tags(self):
+        self.assertEqual(branch_from_decoration("origin/pr, pr"), "pr")
+        self.assertEqual(branch_from_decoration("HEAD -> topic, tag: release"), "topic")
+        self.assertEqual(branch_from_decoration("HEAD, tag: release"), "HEAD")
+        self.assertIsNone(branch_from_decoration("tag: release, refs/stash"))
+
+    def test_follow_stacked_branches_to_the_last_tip_without_crossing_a_fork(self):
+        view = sublime.active_window().new_file()
+        view.set_scratch(True)
+        self.addCleanup(view.close)
+        self.addCleanup(unstub)
+        view.run_command("append", {"characters": (
+            "● ecc60077 (other) Another branch\n"
+            "| ● 7b027bd1 (pr) PR tip\n"
+            "● | e5837527 Unrelated but closer in the view\n"
+            "| ● 0ce22410 (pr-base) First branch in the stack\n"
+            "| ● 5bbc6f7a Selected\n"
+            "|/\n"
+            "● b8dd17c6 (base) Decorated fork\n"
+        )})
+        view.settings().set("git_savvy.log_graph_view.all_branches", True)
+        cmd = gs_log_graph_open_commit(view)
+        view.settings().set("git_savvy.log_graph_view.drawn_branch_tips", {
+            "ecc60077": "other", "7b027bd1": "pr", "0ce22410": "pr-base", "b8dd17c6": "base",
+        })
+        when(cmd).current_state().thenReturn({})  # No branch listing needed, even on a cold open.
+        self.assertEqual(cmd.branch_hint(Char(view, view.text_point(4, 2))), "pr")
+        self.assertEqual(cmd.branch_hint(Char(view, view.text_point(3, 2))), "pr")
+        self.assertEqual(cmd.branch_hint(Char(view, view.text_point(1, 2))), "pr")
+        self.assertIsNone(cmd.branch_hint(Char(view, view.text_point(6, 0))))
+
+    def test_collapsed_lanes_do_not_connect_unrelated_dots_in_the_same_column(self):
+        view = sublime.active_window().new_file()
+        view.set_scratch(True)
+        self.addCleanup(view.close)
+        self.addCleanup(unstub)
+        view.run_command("append", {"characters": (
+            ".. ● 1bd90415de Other commit\n"
+            ".. ● bc5a5b0a76 (HEAD -> graph-indent-right-lanes) Selected\n"
+            ".. ● e9b5720bef Another commit\n"
+        )})
+        view.settings().set("git_savvy.log_graph_view.drawn_branch_tips", {"bc5a5b0a76": "graph-indent-right-lanes"})
+        cmd = gs_log_graph_open_commit(view)
+        when(cmd).current_state().thenReturn({})
+        self.assertEqual(cmd.branch_hint(Char(view, view.text_point(1, 3))), "graph-indent-right-lanes")
+        self.assertIsNone(cmd.branch_hint(Char(view, view.text_point(2, 3))))
+
+    def test_long_lane_only_uses_its_endpoint(self):
+        view = sublime.active_window().new_file()
+        view.set_scratch(True)
+        self.addCleanup(view.close)
+        self.addCleanup(unstub)
+        view.run_command("append", {"characters": "".join(f"● {i:08x} commit\n" for i in range(101))})
+        cmd = gs_log_graph_open_commit(view)
+        when(cmd).current_state().thenReturn({})
+        start = Char(view, view.text_point(99, 0))
+        key = "git_savvy.log_graph_view.drawn_branch_tips"
+        view.settings().set(key, {"00000001": "mid-stack"})
+        self.assertIsNone(cmd.branch_hint(start))
+        view.settings().set(key, {"00000000": "HEAD", "00000001": "mid-stack"})
+        self.assertEqual(cmd.branch_hint(start), "HEAD")
+        self.assertIsNone(cmd.branch_hint(Char(view, view.text_point(100, 0))))
+
+    def test_scoped_pr_graph_supplies_hint_without_walking(self):
+        view = sublime.active_window().new_file()
+        self.addCleanup(view.close)
+        self.addCleanup(unstub)
+        cmd = gs_log_graph_open_commit(view)
+        pr = SimpleNamespace(canonical_name="origin/pr", is_remote=True, active=False)
+        when(cmd).current_state().thenReturn({"branches": [pr]})
+        settings = view.settings()
+        settings.set("git_savvy.log_graph_view.branches", ["origin/pr"])
+        self.assertEqual(cmd.branch_hint(None), "refs/remotes/origin/pr")
+        settings.set("git_savvy.log_graph_view.branch_upstreams", ["main"])
+        self.assertIsNone(cmd.branch_hint(None))
+        settings.erase("git_savvy.log_graph_view.branch_upstreams")
+        settings.set("git_savvy.log_graph_view.all_branches", True)
+        self.assertIsNone(cmd.branch_hint(None))
 
 
 def fixture(name):

@@ -1,14 +1,15 @@
-from concurrent.futures import Future
 import os
 import subprocess
 from pathlib import Path
-from threading import current_thread
+from threading import current_thread, Event
 
 import sublime
 from unittesting import DeferrableTestCase
 
+from GitSavvy.core import _history_pages as pages, history_navigation as nav
+from GitSavvy.core.git_future import AbortableFuture
 from GitSavvy.core.interfaces import show_file_at_commit as module
-from GitSavvy.core.git_mixins.history import FileRevision, HistoryMixin
+from GitSavvy.core.file_history import FileHistoryEntry, FileRevision
 from GitSavvy.tests.mockito import ANY, unstub, verify, when
 from GitSavvy.tests.test_git.common import GitRepoTestCase, startupinfo
 
@@ -19,33 +20,64 @@ class TestOpenFileInRepository(GitRepoTestCase):
         view = self.window.active_view()
         self.assertEqual(view.substr(sublime.Region(0, view.size())), "README")
 
+    def test_latest_opens_and_navigates_before_history_reaches_eof(self):
+        path = Path(self._temp_dir, "tail.txt")
+        for line in ("first", "second", "third"):
+            path.write_text(line)
+            subprocess.check_call(["git", "add", path.name], cwd=self._temp_dir, startupinfo=startupinfo)
+            subprocess.check_call(["git", "commit", "-qm", line], cwd=self._temp_dir, startupinfo=startupinfo)
+
+        release = Event()
+        self.addCleanup(unstub)
+        self.addCleanup(release.set)
+        stream = pages.stream_history
+        starts = []
+
+        def delay_tail(cmd, start, filename, limit, got_proc):
+            starts.append(start)
+            for i, entry in enumerate(stream(cmd, start, filename, limit, got_proc)):
+                if i == 2 and not release.wait(5):
+                    raise AssertionError("navigation waited for the rest of the history page")
+                yield entry
+
+        when(pages).stream_history(...).thenAnswer(delay_tail)
+        self.window.run_command("gs_show_file_at_commit", {"filepath": str(path)})
+        view = self.window.active_view()
+        self.addCleanup(view.close)
+        self.assertEqual(view.substr(sublime.Region(0, view.size())), "third")
+        view.run_command("gs_show_file_at_commit_open_previous_commit")
+        self.assertEqual(view.substr(sublime.Region(0, view.size())), "second")
+        release.set()
+        yield lambda: view in module.views_with_reference_document
+        tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self._temp_dir, startupinfo=startupinfo)
+        self.assertEqual(starts, [tip.decode().strip()])
+
     def test_closing_dinosaur_aborts_previous_revision_walk(self):
         self.addCleanup(unstub)
         self.addCleanup(setattr, module, "OPEN_BUDGET", module.OPEN_BUDGET)
         module.OPEN_BUDGET = 0
         marker = Path(self._temp_dir, "git-started")
-        stopped = Future()
+        children = []
+        run_git = module.GitContext.git
 
-        ctx = module.GitContext(self.window, self.window.active_view())
+        def slow_log(cmd, verb, *args, **kwargs):
+            if verb == "log" and kwargs.get("just_the_proc"):
+                proc = run_git(cmd, "-c", "alias.slow=!echo ready > git-started; exec sleep 10", "slow", **kwargs)
+                children.append(proc)
+                return proc
+            return run_git(cmd, verb, *args, **kwargs)
 
-        def slow_load(rev):
-            try:
-                ctx.git("-c", "alias.slow=!echo ready > git-started; exec sleep 5", "slow")
-            except Exception as e:
-                stopped.set_exception(e)
-                raise
-            else:
-                stopped.set_result(None)
-
-        when(module.GitContext).previous_revision(...).thenAnswer(slow_load)
+        module.GitContext.git = slow_log
+        self.addCleanup(delattr, module.GitContext, "git")
         self.window.run_command("gs_show_file_at_commit", {"filepath": os.path.join(self._temp_dir, "README.md")})
         waiting = self.window.active_view()
         self.assertTrue(waiting.settings().get("git_savvy.loading_revision_view"))
         yield marker.exists
         waiting.close()
-        yield stopped.done
-        with self.assertRaises(module.AbortedGitCall):
-            stopped.result()
+        yield lambda: children and children[0].poll() is not None
+        proc, = children
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(proc.aborted_by_user)
 
 
 class TestWaitingView(DeferrableTestCase):
@@ -58,7 +90,7 @@ class TestWaitingView(DeferrableTestCase):
         self.addCleanup(unstub)
         self.addCleanup(setattr, module, "OPEN_BUDGET", module.OPEN_BUDGET)
         module.OPEN_BUDGET = 0.05
-        self.future = module.AbortableFuture()
+        self.future = AbortableFuture()
         self.ticks = []
         self.ui_turns = []
 
@@ -80,7 +112,7 @@ class TestWaitingView(DeferrableTestCase):
             self.events.append("create")
             return new_buffer(*args)
 
-        when(module).run_as_abortable_future(...).thenAnswer(start)
+        when(nav).run_as_abortable_future(...).thenAnswer(start)
         when(module).new_revision_buffer(...).thenAnswer(create)
         when(module).enqueue_on_worker(...)
         schedule = sublime.set_timeout
@@ -172,6 +204,127 @@ class TestWaitingView(DeferrableTestCase):
         self.ticks.pop()()
 
 
+class TestPendingRevisionNavigation(DeferrableTestCase):
+    def setUp(self):
+        self.window = sublime.active_window()
+        self.addCleanup(unstub)
+        self.source = self.make_view()
+        self.path = "/repo/file"
+        self.x = FileRevision("ccc3", self.path)
+        self.parent = FileRevision("aaa2", self.path)
+        self.source.settings().set("git_savvy.commit_hash", self.x.commit_hash)
+        nav.anchor_on_branch(self.source, "topic", "aaa4")
+        source_history = nav.history_for(self.source)
+        self.original = source_history.investigation
+        source_history.trail.remember_revisions(self.path, self.x, {self.parent: self.x})
+
+        def stream(cmd, start, *args, **kwargs):
+            for commit in (start, "ccc3", "aaa2" if start == "aaa4" else "bbb2"):
+                yield FileHistoryEntry(commit, "date", commit, None)
+
+        when(pages).stream_history(...).thenAnswer(stream)
+        source_history.previous_commit("aaa4")
+        when(module.GitContext).to_short_hash("ccc3").thenReturn("ccc3")
+        when(module.GitContext).get_revision_content(self.x).thenReturn("file at X")
+        when(nav.HistoryCursor).previous_revision(...).thenRaise(AssertionError("lost opening trail"))
+        when(module).enqueue_on_worker(...)
+        self.addCleanup(setattr, module, "OPEN_BUDGET", module.OPEN_BUDGET)
+        module.OPEN_BUDGET = 0
+        self.future = AbortableFuture()
+        self.ticks = []
+
+        def delay(prepare, cmd, pending):
+            self.pending = pending
+            self.prepare = lambda: prepare(cmd, pending)
+            return self.future
+
+        when(nav).run_as_abortable_future(...).thenAnswer(delay)
+        schedule = sublime.set_timeout
+        when(sublime).set_timeout(...).thenAnswer(schedule)
+        when(sublime).set_timeout(ANY, 250).thenAnswer(lambda fn, ms: self.ticks.append(fn))
+
+    def make_view(self):
+        view = self.window.new_file()
+        view.set_scratch(True)
+        view.settings().set("git_savvy.repo_path", sublime.packages_path())
+        self.addCleanup(view.close)
+        return view
+
+    def open_revision(self):
+        self.window.focus_view(self.source)
+        self.window.run_command("gs_show_file_at_commit", {
+            "filepath": self.path, "historical_filepath": self.path, "commit_hash": "ccc3"
+        })
+        waiting = self.window.active_view()
+        self.addCleanup(waiting.close)
+        self.assertTrue(waiting.settings().get("git_savvy.loading_revision_view"))
+        self.tick = self.ticks.pop()
+        return waiting
+
+    def deliver(self):
+        self.future.set_result(self.prepare())
+        self.tick()
+
+    def assert_opening_route(self, view):
+        history = nav.history_for(view)
+        self.assertIs(history.investigation, self.original)
+        self.assertEqual(history.branch_name, "topic")
+        self.assertEqual(history.previous_revision(self.x), self.parent)
+        self.assertEqual(history.previous_commit("ccc3"), "aaa2")
+
+    def test_last_source_closes_before_prepare_populates_placeholder(self):
+        waiting = self.open_revision()
+        wrong = FileRevision("bbb2", self.path)
+        nav.history_for(self.source).trail.remember_revisions(self.path, wrong, {wrong: self.x})
+        self.source.close()
+        self.deliver()
+        self.assertEqual(waiting.substr(sublime.Region(0, waiting.size())), "file at X")
+        self.assert_opening_route(waiting)
+
+    def make_revision_sibling(self):
+        sibling = self.make_view()
+        settings = sibling.settings()
+        settings.set("git_savvy.file_path", self.path)
+        settings.set(module.HISTORICAL_FILEPATH, self.path)
+        settings.set("git_savvy.show_file_at_commit_view.commit", "ccc3")
+        settings.set("git_savvy.show_file_at_commit_view", True)
+        nav.inherit_navigation(self.source, sibling, "ccc3")
+        return sibling
+
+    def test_reused_sibling_adopts_opening_route_after_origin_changes(self):
+        sibling = self.make_revision_sibling()
+        wrong = FileRevision("bbb2", self.path)
+        history = nav.history_for(sibling)
+        history.trail.remember_revisions(self.path, wrong, {wrong: self.x})
+        history.previous_commit("bbb4")
+        waiting = self.open_revision()
+        nav.history_for(self.source).trail.remember_revisions(self.path, wrong, {wrong: self.x})
+        nav.anchor_on_branch(self.source, "other", "bbb4")
+        self.deliver()
+        self.assertFalse(waiting.is_valid())
+        self.assertEqual(self.window.active_view(), sibling)
+        self.assert_opening_route(sibling)
+        self.assertEqual(nav.history_for(self.source).branch_name, "other")
+
+    def test_orphaned_reuse_drops_last_claim_without_populating_placeholder(self):
+        sibling = self.make_revision_sibling()
+        waiting = self.open_revision()
+        self.source.close()
+        sibling.close()
+        self.deliver()
+        self.assertIsNone(self.future.result().text)
+        self.assertTrue(self.pending.closed)
+        self.assertNotIn(waiting, self.window.views())
+
+    def test_closed_placeholder_drops_last_claim_on_late_success(self):
+        waiting = self.open_revision()
+        self.source.close()
+        waiting.close()
+        self.deliver()
+        self.assertNotIn(waiting, self.window.views())
+        self.assertTrue(self.pending.closed)
+
+
 class TestOpenFileRevision(DeferrableTestCase):
     def test_constructor_loads_historical_path_off_main_thread(self):
         window = sublime.active_window()
@@ -190,7 +343,9 @@ class TestOpenFileRevision(DeferrableTestCase):
         when(module.GitCommand).to_short_hash("123abcd").thenReturn("123abcd")
         when(module.GitCommand).check_path_from_head(path, "123abcd").thenAnswer(resolve)
         target = FileRevision("123abcd", "/repo/older.py")
-        when(module.GitCommand).previous_revision(target).thenAnswer(lambda rev: threads.append(current_thread()))
+        when(nav.HistoryCursor).previous_revision(ANY, target).thenAnswer(
+            lambda cmd, rev: threads.append(current_thread())
+        )
         when(module.GitCommand).get_file_content_at_commit("/repo/older.py", "123abcd").thenReturn("old text")
         when(module).enqueue_on_worker(...)
 
@@ -229,14 +384,13 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         self.addCleanup(unstub)
         when(module.GitCommand).check_path_from_head(...).thenRaise(AssertionError("Unexpected lookup"))
         walks = []
-        walk = HistoryMixin._walk_revisions
+        stream = pages.stream_history
 
-        def counted(cmd, start, filename, **kwargs):
+        def counted(cmd, start, filename, limit, got_proc):
             walks.append((FileRevision(start, filename), current_thread()))
-            return walk(cmd, start, filename, **kwargs)
+            return stream(cmd, start, filename, limit, got_proc)
 
-        self.addCleanup(setattr, HistoryMixin, "_walk_revisions", walk)
-        HistoryMixin._walk_revisions = counted
+        when(pages).stream_history(...).thenAnswer(counted)
         self.window.run_command("gs_show_commit", {"commit_hash": commit})
         patch = self.window.active_view()
         line = patch.find("+line in the patch", 0, sublime.LITERAL)
@@ -270,11 +424,12 @@ class TestOpenPreRenameHunk(GitRepoTestCase):
         revision.run_command("gs_show_file_at_commit_open_next_commit")
         self.assertEqual(module.current_revision(revision), old)
 
-        # Opening paid for this page once, on the cancellable thread.
+        # Opening and navigating share a single streamed page.
         self.assertEqual([rev for rev, _ in walks], [old])
         self.assertIsNot(walks[0][1], current_thread())
 
         revision.run_command("gs_show_file_at_commit_open_next_commit")
+        yield lambda: module.current_revision(revision) != old
         self.assertEqual(
             module.current_revision(revision), FileRevision(renamed, os.path.join(self._temp_dir, "new.txt"))
         )

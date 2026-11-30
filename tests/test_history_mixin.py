@@ -9,16 +9,8 @@ from unittesting import DeferrableTestCase
 from GitSavvy.tests.mockito import unstub, when, verify
 from GitSavvy.tests.parameterized import parameterized as p
 
-from GitSavvy.core.git_mixins.history import (
-    commit_info_cache,
-    CommitHistoryInfo,
-    FileRevision,
-    FileHistoryEntry,
-    FileStatus,
-    HistoryMixin,
-    parse_file_history_log,
-    parse_name_status_z
-)
+from GitSavvy.core.file_history import CommitHistoryInfo, FileHistoryEntry, FileRevision, FileStatus, commit_info_cache
+from GitSavvy.core.git_mixins.history import HistoryMixin, parse_file_history_log, parse_name_status_z
 
 
 RS = "\x1e"
@@ -95,6 +87,9 @@ class TestResolveReflogRefs(DeferrableTestCase):
 
 
 class TestDescribeGraphLine(DeferrableTestCase):
+    def setUp(self):
+        when(HistoryMixin).get_repo_path().thenReturn("/repo")
+
     def tearDown(self):
         unstub()
 
@@ -136,8 +131,8 @@ class TestDescribeGraphLine(DeferrableTestCase):
             f"{RS}{parent.commit_hash}{US}date{US}parent{NUL}"
             f"{RS}{root.commit_hash}{US}date{US}root{NUL}"
         )
-        self.assertEqual(test.previous_revision(tip), parent)
-        self.assertEqual(test.previous_revision(parent), root)
+        self.assertEqual(test.previous_change_before(tip), parent)
+        self.assertEqual(test.previous_change_before(parent), root)
         verify(test, times=2).git("log", ...)
 
     def test_next_commits_returns_right_to_left_chain_dict(self):
@@ -183,20 +178,24 @@ class TestDescribeGraphLine(DeferrableTestCase):
             f"{RS}ddd1{US}date{US}tip{NUL}{RS}ddd0{US}date{US}root{NUL}"
         )
         self.assertEqual(test.previous_commit("HEAD"), "ddd0")
-        self.assertEqual(test.previous_commit("ddd1"), "ddd0")
-        self.assertIsNone(test.previous_commit("ddd0"))
         verify(test).git("log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s",
-                         "-z", "-201", "HEAD", None)
+                         "-z", "-2", "HEAD", None)
 
     def test_commit_subject_and_date_uses_cache_without_fetching(self):
         from GitSavvy.core.git_mixins.history import CommitInfo
         test = HistoryMixin()
         commit_info_cache.clear()
-        commit_info_cache["c3"] = CommitHistoryInfo("cached subject", "2026-5-7")
+        commit_info_cache["/repo", "c3"] = CommitHistoryInfo("cached subject", "2026-5-7")
 
         result = test.commit_subject_and_date("c3")
 
         self.assertEqual(result, CommitInfo("c3", "cached subject", "2026-5-7"))
+
+    def test_same_abbreviation_in_another_repo_does_not_override_metadata(self):
+        test = HistoryMixin()
+        FileHistoryEntry("c3", "date", "original", None).remember_commit("/repo")
+        FileHistoryEntry("c3", "date", "unrelated", None).remember_commit("/somewhere-else")
+        self.assertEqual(test.commit_subject_and_date("c3").subject, "original")
 
     def test_commit_subject_and_date_fetches_on_cache_miss(self):
         from GitSavvy.core.git_mixins.history import CommitInfo
@@ -210,7 +209,7 @@ class TestDescribeGraphLine(DeferrableTestCase):
 
         verify(test).git("log", "--topo-order", "--format=%x1e%h%x1f%ci%x1f%s", "-z", "-1", "c3", None)
         self.assertEqual(result, CommitInfo("c3", "fetched", "2026-5-7"))
-        self.assertIn("c3", commit_info_cache)
+        self.assertIn(("/repo", "c3"), commit_info_cache)
 
     def test_commit_subject_and_date_resolves_ref_via_first_fetched_hash(self):
         from GitSavvy.core.git_mixins.history import CommitInfo
@@ -264,35 +263,6 @@ class TestDescribeGraphLine(DeferrableTestCase):
                 (None, "new.py"),
                 2
             ),
-            3
-        )
-
-    def test_find_matching_lineno_in_file_history_from_worktree(self):
-        test = HistoryMixin()
-        when(test).check_path_from_head("new.py", "abc123").thenReturn("old.py")
-        when(test).reverse_find_matching_lineno_between_files(
-            ("abc123", "old.py"),
-            (None, "new.py"),
-            3
-        ).thenReturn(2)
-
-        self.assertEqual(
-            test.find_matching_lineno_in_file_history(None, "abc123", 3, "new.py"),
-            2
-        )
-
-    def test_find_matching_lineno_in_file_history_between_commits(self):
-        test = HistoryMixin()
-        when(test).check_path_from_head("new.py", "abc123").thenReturn("old.py")
-        when(test).check_path_from_head("new.py", "def456").thenReturn("new.py")
-        when(test).find_matching_lineno_between_files(
-            ("abc123", "old.py"),
-            ("def456", "new.py"),
-            2
-        ).thenReturn(3)
-
-        self.assertEqual(
-            test.find_matching_lineno_in_file_history("abc123", "def456", 2, "new.py"),
             3
         )
 
@@ -411,7 +381,7 @@ class TestRevisionWalk(DeferrableTestCase):
         # therefore returns tip, left in this range, but tip, right from HEAD.
         self.assertEqual(cmd._walk_revisions(tip.commit_hash, tip.filename, stop_at=stop),
                          [tip, FileRevision(left, str(path))])
-        self.assertEqual(cmd.previous_revision(tip), FileRevision(right, str(path)))
+        self.assertEqual(cmd.previous_change_before(tip), FileRevision(right, str(path)))
 
     def test_branch_renames_and_cache_reuse(self):
         # HEAD keeps the original name. Rename twice on another branch,
@@ -445,29 +415,28 @@ class TestRevisionWalk(DeferrableTestCase):
         calls.clear()
         self.assertEqual(cmd.commit_subject_and_date(middle.commit_hash).subject, "first rename")
         self.assertEqual(calls, [])
-        self.assertEqual(cmd.previous_revision(new), middle)
-        self.assertEqual(cmd.previous_revision(middle), old)
-        self.assertEqual(len(calls), 1)  # One unrestricted page warmed both edges.
+        self.assertEqual(list(cmd.iter_revisions(new)), [new, middle, old])
+        self.assertEqual(cmd.previous_change_before(new), middle)
+        self.assertEqual(cmd.previous_change_before(middle), old)
+        self.assertEqual(len(calls), 3)  # Without a destination view, individual queries are independent.
 
-        # HEAD moves without us pinning it for a cache key. A two-record
-        # walk establishes a backward link, but not that its lookahead is a root.
+        # HEAD moves without us pinning it for a cache key.
         git("checkout", "-q", "feature")
         calls.clear()
-        self.assertEqual(cmd.recent_revision_at_head(new.filename, limit=2), new)
-        self.assertEqual(cmd.previous_revision(new, limit=2), middle)
+        self.assertEqual(cmd.recent_revision(new.filename), new)
+        self.assertEqual(cmd.previous_change_before(new), middle)
         self.assertEqual(cmd.commit_subject_and_date(new.commit_hash).subject, "second rename")
-        self.assertEqual(len(calls), 1)
-        self.assertIn("-2", calls[0])
+        self.assertEqual(len(calls), 2)
         self.assertIn("HEAD", calls[0])
         git("checkout", "-q", "main")
-        self.assertIsNone(cmd.recent_revision_at_head(new.filename, limit=2))
+        self.assertIsNone(cmd.recent_revision(new.filename))
 
         # At an untouched snapshot, 'recent' and 'previous' coincide.
         self.assertEqual(cmd.recent_revision(tip), new)
-        self.assertEqual(cmd.previous_revision(tip), new)
+        self.assertEqual(cmd.previous_change_before(tip), new)
         self.assertEqual(cmd.recent_revision(new), new)
-        self.assertIsNone(cmd.previous_revision(old))
-        self.assertEqual(cmd.next_revision(unchanged, "feature"), new)
+        self.assertIsNone(cmd.previous_change_before(old))
+        self.assertEqual(cmd.next_revisions(unchanged, "feature")[unchanged], new)
         self.assertEqual(cmd.next_revisions(tip, "feature"), {})
 
         # A hex-looking branch is still a moving ref. Never cache its spelling.
