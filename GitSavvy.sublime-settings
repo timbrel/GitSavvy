@@ -203,6 +203,16 @@
     "github_per_page_max" : 100,
 
     /*
+        Suggested local branch name when reviewing a GitHub pull request.
+        {nr} is the PR number, {branch} the source branch, and {user} the PR
+        author's login. {shortuser} keeps a plain login unchanged or takes
+        initials from dot- or dash-separated parts (e.g. jane-doe -> jd).
+        Keep #{nr} in custom templates so the graph recognizes the PR reference:
+        press `o` on #123 to open the PR, or hover over it for a tooltip.
+    */
+    "github_pr_branch_name_template": "pr/#{nr}-{branch}",
+
+    /*
     maximum number of items per page when requesting from gitlab
     */
     "gitlab_per_page_max" : 100,
