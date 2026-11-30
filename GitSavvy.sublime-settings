@@ -234,38 +234,42 @@
      */
     "inline_diff_auto_scroll": true,
 
-    // Set any color below to null to inherit that property from the active scheme.
+    // scope(...) uses the foreground of a scope stack in the destination
+    // scheme; background() uses its editor background. Plain Sublime colors,
+    // including var(...) and color(...), are passed through unchanged.
+    // Set a property to null to inherit (for region text with no background
+    // override, GitSavvy supplies a near-identical editor background).
     // Omitting a key from your user settings keeps its GitSavvy default.
     "colors": {
         "log_graph": {
-            "selected_item_foreground": "#aaf",
+            "selected_item_foreground": "scope(constant.other.git.branch.special.git-savvy)",
             "selected_item_background": null,
-            "commit_dot_foreground": "#9911",
-            "commit_dot_background": "#991",
-            "path_foreground": "#991",
-            "path_background": "#99991109",
-            "commit_dot_above_foreground": "#f91d",
-            "commit_dot_above_background": "#99991109",
-            "path_above_foreground": "#19d",
-            "path_above_background": "#99991109",
-            "matching_commit_foreground": "#1991",
-            "matching_commit_background": "#199",
+            "commit_dot_foreground": "background()",
+            "commit_dot_background": "scope(string.other.issue.git-savvy)",
+            "path_foreground": "scope(string.other.issue.git-savvy)",
+            "path_background": null,
+            "commit_dot_above_foreground": "scope(storage.type.time.git-savvy)",
+            "commit_dot_above_background": null,
+            "path_above_foreground": "scope(string.other.issue.git-savvy)",
+            "path_above_background": null,
+            "matching_commit_foreground": "background()",
+            "matching_commit_background": "scope(entity.name.function)",
             // For multiselect markers, "foreground" means the prominent marker
-            // color and "background" the subtle shine-through tint.
-            "multiselect_foreground": "#0aa",
-            "multiselect_background": "#0aa1"
+            // color and "background" the contrasting text color.
+            "multiselect_foreground": "scope(entity.name.function)",
+            "multiselect_background": "background()"
         },
         "diff": {
-            "multiselect_foreground": "#0af",
-            "multiselect_background": "#0af1"
+            "multiselect_foreground": "scope(entity.name.function)",
+            "multiselect_background": "background()"
         },
         "commit": {
-            "multiselect_foreground": "#0af",
-            "multiselect_background": "#0af1"
+            "multiselect_foreground": "scope(entity.name.function)",
+            "multiselect_background": "background()"
         },
         "dashboard": {
-            "multiselect_foreground": "#0af",
-            "multiselect_background": "#0af1"
+            "multiselect_foreground": "scope(entity.name.function)",
+            "multiselect_background": "background()"
         }
     },
 

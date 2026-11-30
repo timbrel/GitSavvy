@@ -17,7 +17,7 @@ class TestReadDefaultSettings(DeferrableTestCase):
 
         self.assertEqual(
             settings["colors"]["log_graph"]["commit_dot_background"],
-            "#991"
+            "scope(string.other.issue.git-savvy)"
         )
 
 

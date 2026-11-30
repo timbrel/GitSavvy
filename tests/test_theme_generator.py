@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 
+import sublime
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core import theme_generator
+from GitSavvy.core.settings import read_default_settings
 from GitSavvy.core.theme_generator import ColorRef, ScopedStyle
-from GitSavvy.tests.mockito import unstub, when
+from GitSavvy.core.view import replace_view_content
+from GitSavvy.tests.mockito import mock, unstub, when
 
 
 class TestThemeGenerator(DeferrableTestCase):
@@ -15,6 +19,8 @@ class TestThemeGenerator(DeferrableTestCase):
         theme_generator.stop_watchers()
         self.provided_styles = theme_generator._provided_styles.copy()
         theme_generator._provided_styles.clear()
+        self.view = mock()
+        when(self.view).style().thenReturn({"background": "#002130"})
 
     def tearDown(self) -> None:
         theme_generator.stop_watchers()
@@ -30,7 +36,8 @@ class TestThemeGenerator(DeferrableTestCase):
         when(theme_generator).color_value("log_graph", "selected_item_foreground").thenReturn("#1f11")
         when(theme_generator).color_value("log_graph", "selected_item_background").thenReturn("#1a1")
 
-        scheme = theme_generator.sublime.decode_value(theme_generator.render_scheme({"graph": [style]}))
+        rendered = theme_generator.render_scheme(self.view, {"graph": [style]})
+        scheme = theme_generator.sublime.decode_value(rendered)
 
         self.assertEqual(scheme["rules"], [{
             "name": "GitSavvy Selected Graph Item",
@@ -39,24 +46,33 @@ class TestThemeGenerator(DeferrableTestCase):
             "background": "#1a1"
         }])
 
+    def test_resolves_a_scope_stack_without_interpreting_native_colors(self) -> None:
+        stack = "source.python meta.function.python entity.name.function"
+        when(self.view).style_for_scope(stack).thenReturn({"foreground": "#abcdef"})
+        native = "color(var(accent) l(+ 10%))"
+        style = ScopedStyle("Marker", "marker", foreground=f"scope({stack})", background=native)
+
+        rendered = theme_generator.render_scheme(self.view, {"test": [style]})
+        rule, = sublime.decode_value(rendered)["rules"]
+        self.assertEqual(rule["foreground"], "#abcdef")
+        self.assertEqual(rule["background"], native)
+
     def test_null_background_uses_a_neighbor_of_the_palette_background(self) -> None:
         style = ScopedStyle(
             "Marker", "git_savvy.marker",
             foreground="#123", background=ColorRef("test", "background")
         )
         when(theme_generator).color_value("test", "background").thenReturn(None)
-        when(theme_generator.sublime).ui_info().thenReturn({
-            "color_scheme": {"palette": {"background": "#002130"}}
-        })
 
-        scheme = theme_generator.sublime.decode_value(theme_generator.render_scheme({"graph": [style]}))
+        rendered = theme_generator.render_scheme(self.view, {"graph": [style]})
+        scheme = theme_generator.sublime.decode_value(rendered)
 
         self.assertEqual(scheme["rules"], [{
             "name": "Marker", "scope": "git_savvy.marker",
             "foreground": "#123", "background": "#002131"
         }])
 
-    def test_start_only_primes_watchers(self) -> None:
+    def test_watchers_schedule_refresh_only_after_relevant_changes(self) -> None:
         preferences = WatchableSettings({
             "color_scheme": "Packages/Example/Example.sublime-color-scheme"
         })
@@ -79,23 +95,28 @@ class TestThemeGenerator(DeferrableTestCase):
         theme_generator.start_watchers()
 
         self.assertEqual(len(theme_generator._settings_watchers), 3)
-        self.assertEqual(
-            theme_generator._settings_watchers[
-                "Preferences.sublime-settings"
-            ].values,
-            (
-                "Packages/Example/Example.sublime-color-scheme",
-                None,
-                None,
-            )
-        )
+        self.assertEqual(queued, [])
+
+        syntax_settings.set("font_size", 14)
         self.assertEqual(queued, [])
 
         preferences.set("font_size", 14)
         self.assertEqual(queued, [])
 
+        notify = preferences.callbacks[theme_generator.WATCHER_KEY]
+        theme_generator.on_pre_save_color_scheme("Other.sublime-color-scheme")
+        theme_generator.on_pre_save_color_scheme("Example.txt")
+        notify()
+        self.assertEqual(queued, [])
+
+        theme_generator.on_pre_save_color_scheme("Packages/User/Example.sublime-color-scheme")
+        self.assertEqual(queued, [])
+        notify()
+        notify()
+        self.assertEqual(queued, [(theme_generator.refresh, ())])
+        queued.clear()
         preferences.set("color_scheme", "Packages/Example/Other.sublime-color-scheme")
-        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued, [(theme_generator.refresh, ())])
 
     def test_provide_replaces_styles_and_schedules_refresh_after_start(self) -> None:
         settings = WatchableSettings({})
@@ -105,7 +126,6 @@ class TestThemeGenerator(DeferrableTestCase):
             lambda callback, *args: queued.append((callback, args))
         )
         theme_generator.start_watchers()
-        queued.clear()
 
         style = marker_style()
         theme_generator.provide("graph", [style])
@@ -134,7 +154,9 @@ class TestThemeGenerator(DeferrableTestCase):
 
         schemes = theme_generator.effective_color_schemes("graph")
 
-        self.assertEqual(schemes, ["Syntax.sublime-color-scheme"])
+        self.assertEqual(schemes, {
+            "Syntax.sublime-color-scheme": "Packages/Example/Syntax.sublime-color-scheme"
+        })
 
     def test_auto_scheme_falls_back_to_preferences_for_each_mode(self) -> None:
         when(theme_generator.sublime).load_settings(
@@ -151,10 +173,10 @@ class TestThemeGenerator(DeferrableTestCase):
 
         schemes = theme_generator.effective_color_schemes("graph")
 
-        self.assertEqual(schemes, [
-            "Light.sublime-color-scheme",
-            "Dark.sublime-color-scheme",
-        ])
+        self.assertEqual(schemes, {
+            "Light.sublime-color-scheme": "Packages/Example/Light.tmTheme",
+            "Dark.sublime-color-scheme": "Packages/Example/Dark.sublime-color-scheme",
+        })
 
     def test_scheme_names_are_normalized_to_the_modern_extension(self) -> None:
         self.assertEqual(
@@ -189,7 +211,7 @@ class TestThemeGenerator(DeferrableTestCase):
             "dashboard", "multiselect_background"
         ).thenReturn("#def")
 
-        contents = theme_generator.render_scheme()
+        contents = theme_generator.render_scheme(self.view)
         scheme = theme_generator.sublime.decode_value(contents)
 
         self.assertTrue(contents.startswith(theme_generator.DOCUMENTATION_HEADER))
@@ -211,13 +233,10 @@ class TestThemeGenerator(DeferrableTestCase):
     def test_synchronizes_the_active_filename_set(self) -> None:
         contents = "first contents\n"
         updated_contents = "updated contents\n"
-        records = []
-        when(theme_generator.app_state).get(
-            theme_generator.GENERATED_SCHEMES_KEY
-        ).thenAnswer(lambda key: records[-1] if records else None)
-        when(theme_generator.app_state).set(
-            theme_generator.GENERATED_SCHEMES_KEY, ...
-        ).thenAnswer(lambda key, value: records.append(value))
+        key = theme_generator.GENERATED_SCHEMES_KEY
+        state = {key: {"version": "old shared digest", "filenames": []}}
+        when(theme_generator.app_state).get(key, {}).thenAnswer(state.get)
+        when(theme_generator.app_state).set(key, ...).thenAnswer(state.__setitem__)
         with tempfile.TemporaryDirectory() as directory:
             when(theme_generator.sublime).packages_path().thenReturn(directory)
             output_dir = os.path.join(directory, "User", "GitSavvy")
@@ -232,9 +251,10 @@ class TestThemeGenerator(DeferrableTestCase):
                 with open(path, "w", encoding="utf-8") as file:
                     file.write("keep?")
 
-            filenames = {"Selenized (black).sublime-color-scheme"}
-            theme_generator.synchronize_color_schemes(filenames, contents)
-            generated = os.path.join(output_dir, next(iter(filenames)))
+            filename = "Selenized (black).sublime-color-scheme"
+            files = {filename: contents}
+            theme_generator.synchronize_color_schemes(files)
+            generated = os.path.join(output_dir, filename)
             initial_stat = os.stat(generated)
 
             self.assertFalse(os.path.exists(stale))
@@ -243,43 +263,110 @@ class TestThemeGenerator(DeferrableTestCase):
             with open(generated, encoding="utf-8") as file:
                 self.assertEqual(file.read(), contents)
 
-            theme_generator.synchronize_color_schemes(filenames, contents)
+            theme_generator.synchronize_color_schemes(files)
             self.assertEqual(os.stat(generated).st_mtime_ns, initial_stat.st_mtime_ns)
 
             second_filename = "One Dark.sublime-color-scheme"
-            filenames.add(second_filename)
-            theme_generator.synchronize_color_schemes(filenames, contents)
+            files[second_filename] = "other scheme"
+            theme_generator.synchronize_color_schemes(files)
             self.assertEqual(os.stat(generated).st_mtime_ns, initial_stat.st_mtime_ns)
-            self.assertTrue(os.path.exists(os.path.join(output_dir, second_filename)))
+            with open(os.path.join(output_dir, second_filename), encoding="utf-8") as file:
+                self.assertEqual(file.read(), "other scheme")
 
-            theme_generator.synchronize_color_schemes(filenames, updated_contents)
+            previous = state[key].copy()
+            self.assertEqual(previous.keys(), files.keys())
+            files[filename] = updated_contents
+            theme_generator.synchronize_color_schemes(files)
+            self.assertNotEqual(state[key][filename], previous[filename])
+            self.assertEqual(state[key][second_filename], previous[second_filename])
             with open(generated, encoding="utf-8") as file:
                 self.assertEqual(file.read(), updated_contents)
 
-    def test_refresh_writes_identical_contents_to_all_effective_schemes(self) -> None:
-        theme_generator.provide("graph", [marker_style()])
-        theme_generator.provide("status", [])
-        when(theme_generator).effective_color_schemes("graph").thenReturn([
-            "Graph.sublime-color-scheme"
-        ])
-        when(theme_generator).effective_color_schemes("status").thenReturn([
-            "Status.sublime-color-scheme"
-        ])
-        when(theme_generator).color_value("test", "marker").thenReturn("#abc")
-        captured = []
-        when(theme_generator).synchronize_color_schemes(...).thenAnswer(
-            lambda filenames, contents: captured.append((filenames, contents))
-        )
+            os.remove(generated)
+            theme_generator.synchronize_color_schemes(files)
+            self.assertTrue(os.path.isfile(generated))
 
+    def test_refresh_renders_inverted_dot_and_opaque_paths_per_scheme(self) -> None:
+        colors = read_default_settings()["colors"]
+        theme_generator.provide("graph", self.provided_styles["graph"])
+        light = "Breakers.sublime-color-scheme"
+        dark = "Mariana.sublime-color-scheme"
+        when(theme_generator).effective_color_schemes("graph").thenReturn({
+            light: light,
+            dark: "Packages/Color Scheme - Default/" + dark,
+        })
+        when(theme_generator).color_value(...).thenAnswer(lambda ns, key: colors[ns][key])
+        when(theme_generator).enqueue_on_ui(...).thenReturn(None)
+        files = {}
+        when(theme_generator).enqueue_scheme_task(...).thenAnswer(lambda fn, contents: files.update(contents))
+
+        theme_generator.start_watchers()
         theme_generator.refresh()
 
-        self.assertEqual(captured, [(
-            {
-                "Graph.sublime-color-scheme",
-                "Status.sublime-color-scheme",
-            },
-            theme_generator.render_scheme(),
-        )])
+        dots = []
+        for filename in (light, dark):
+            scheme = theme_generator.sublime.decode_value(files[filename])
+            rules = {rule["scope"]: rule for rule in scheme["rules"]}
+            dot = rules["git_savvy.graph.dot"]
+            path = rules["git_savvy.graph.path_char"]
+            self.assertEqual(dot["background"], path["foreground"])
+            self.assertNotEqual(dot["background"], dot["foreground"])
+            self.assertEqual(theme_generator.adjacent_background(dot["foreground"]), path["background"])
+            for rule in rules.values():
+                self.assertRegex(rule["foreground"], r"^#[0-9a-fA-F]{6}$")
+            dots.append(dot["foreground"])
+        self.assertNotEqual(*dots)
+
+    def test_editing_the_source_in_place_updates_a_scope_color(self):
+        theme_generator.provide("graph", [ScopedStyle("Dot", "marker", background="scope(string.other)")])
+        sampled = []
+        with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
+            filename = "GraphRefreshTest.sublime-color-scheme"
+            resource = f"Packages/User/{os.path.basename(directory)}/{filename}"
+
+            def capture(fn, contents):
+                rule, = sublime.decode_value(contents[filename])["rules"]
+                sampled.append(rule["background"])
+
+            path = os.path.join(directory, filename)
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump({"rules": [{"scope": "string", "foreground": "#123456"}]}, file)
+            yield lambda: resource in sublime.find_resources(filename)
+            when(theme_generator).effective_color_schemes("graph").thenReturn({filename: resource})
+            when(theme_generator).enqueue_scheme_task(...).thenAnswer(capture)
+            theme_generator.start_watchers()
+
+            view = sublime.active_window().open_file(path)
+            self.addCleanup(view.close)
+            yield lambda: not view.is_loading()
+            replace_view_content(view, '{"rules": [{"scope": "string", "foreground": "#abcdef"}]}')
+            view.run_command("save")
+            yield lambda: "#abcdef" in sampled
+            theme_generator.stop_watchers()
+
+    def test_generated_rules_leave_mariana_with_an_opaque_modified_line_color(self):
+        # Test the palette Sublime actually infers from the combined rules, not
+        # just the graph regions. Do not extend the user's real Mariana.
+        source = "Packages/Color Scheme - Default/Mariana.sublime-color-scheme"
+        scheme = sublime.decode_value(sublime.load_resource(source))
+        panel_name = "git_savvy_theme_test"
+        window = sublime.active_window()
+        panel = window.create_output_panel(panel_name, unlisted=True)
+        self.addCleanup(window.destroy_output_panel, panel_name)
+        panel.settings().set("color_scheme", source)
+        colors = read_default_settings()["colors"]
+        when(theme_generator).color_value(...).thenAnswer(lambda ns, key: colors[ns][key])
+        rendered = theme_generator.render_scheme(panel, self.provided_styles)
+        scheme["rules"].extend(sublime.decode_value(rendered)["rules"])
+
+        with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
+            filename = "GraphPaletteTest.hidden-color-scheme"
+            resource = f"Packages/User/{os.path.basename(directory)}/{filename}"
+            with open(os.path.join(directory, filename), "w", encoding="utf-8") as file:
+                json.dump(scheme, file)
+            yield lambda: resource in sublime.find_resources(filename)
+            panel.settings().set("color_scheme", resource)
+            self.assertRegex(panel.style()["yellowish"], r"^#[0-9a-fA-F]{6}(?:ff)?$")
 
     def test_migrates_legacy_overrides_only_for_provided_syntaxes(self) -> None:
         theme_generator.provide("graph", [marker_style()])

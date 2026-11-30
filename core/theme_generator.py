@@ -32,6 +32,7 @@ DOCUMENTATION_HEADER = (
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions"
+SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
 
@@ -93,7 +94,7 @@ def provide(syntax_name: str, styles: Sequence[ScopedStyle]) -> None:
 
 
 def start_watchers() -> None:
-    """Prime settings watchers and defer the initial synchronization."""
+    """Watch for changes without regenerating schemes on startup."""
     global _watchers_started
     if _watchers_started:
         return
@@ -133,51 +134,67 @@ def migrate_color_scheme(view: sublime.View) -> None:
             settings.erase(setting_name)
 
 
+def on_pre_save_color_scheme(path: str) -> None:
+    name = normalize_scheme_name(os.path.basename(path))
+    if not name or not _watchers_started:
+        return
+    if any(name in effective_color_schemes(syntax) for syntax in _provided_styles):
+        # Sampling at save time can still see the old colors. Sublime signals
+        # Preferences after reloading the resource, without changing its name.
+        _settings_watchers["Preferences.sublime-settings"].invalidate()
+
+
 def refresh() -> None:
-    provided_styles = _provided_styles.copy()
-    contents = render_scheme(provided_styles)
-    filenames = {
-        filename
-        for syntax_name in provided_styles
-        for filename in effective_color_schemes(syntax_name)
-    }
-    synchronize_color_schemes(filenames, contents)
+    if not _watchers_started:
+        return
+    window = sublime.active_window()
+    if not window:
+        return
+
+    sources: dict[str, str] = {}
+    for syntax_name in _provided_styles:
+        sources.update(effective_color_schemes(syntax_name))
+
+    # style_for_scope belongs to a view. Never switch a user's view to
+    # sample the other auto mode or a syntax-specific scheme.
+    contents = {}
+    probe = window.create_output_panel(SCHEME_PROBE_PANEL, unlisted=True)
+    try:
+        for filename, source in sources.items():
+            probe.settings().set("color_scheme", source)
+            contents[filename] = render_scheme(probe)
+    finally:
+        window.destroy_output_panel(SCHEME_PROBE_PANEL)
+    enqueue_scheme_task(synchronize_color_schemes, contents)
 
 
-def synchronize_color_schemes(filenames: set[str], contents: str) -> None:
+def synchronize_color_schemes(contents: Mapping[str, str]) -> None:
     output_dir = os.path.join(sublime.packages_path(), "User", "GitSavvy")
-    version = hashlib.sha256(contents.encode("utf-8")).hexdigest()
-    previous_version, previous_filenames = generated_schemes_record()
-    filenames_to_write = (
-        filenames - previous_filenames
-        if previous_version == version
-        else filenames
-    )
-
-    if filenames_to_write:
-        os.makedirs(output_dir, exist_ok=True)
-        for filename in filenames_to_write:
-            write_file(os.path.join(output_dir, filename), contents)
-
-    if os.path.isdir(output_dir):
-        for filename in os.listdir(output_dir):
-            if (
-                filename.endswith(OUTPUT_EXTENSION)
-                and filename not in filenames
-                and not filename.startswith(GENERATED_SCHEME_PREFIX)
-            ):
-                os.remove(os.path.join(output_dir, filename))
-
-    record = {
-        "version": version,
-        "filenames": sorted(filenames),
+    existing = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
+    previous = app_state.get(GENERATED_SCHEMES_KEY, {})
+    digests = {
+        filename: hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        for filename, rendered in contents.items()
     }
-    if record != app_state.get(GENERATED_SCHEMES_KEY):
-        app_state.set(GENERATED_SCHEMES_KEY, record)
+    to_write = [
+        filename for filename, digest in digests.items()
+        if filename not in existing or previous.get(filename) != digest
+    ]
+    if to_write:
+        os.makedirs(output_dir, exist_ok=True)
+        for filename in to_write:
+            write_file(os.path.join(output_dir, filename), contents[filename])
+
+    for filename in existing - contents.keys():
+        if filename.endswith(OUTPUT_EXTENSION) and not filename.startswith(GENERATED_SCHEME_PREFIX):
+            os.remove(os.path.join(output_dir, filename))
+
+    if digests != previous:
+        app_state.set(GENERATED_SCHEMES_KEY, digests)
 
 
 def render_scheme(
-    provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
+    view: sublime.View, provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
 ) -> str:
     if provided_styles is None:
         provided_styles = _provided_styles.copy()
@@ -188,13 +205,13 @@ def render_scheme(
             if style not in styles:
                 styles.append(style)
 
-    region_background = None
+    background = view.style()["background"]
     rules = []
     for style in styles:
         properties = {
             key: resolved
             for key, value in style.properties.items()
-            if (resolved := resolve_style_value(value)) is not None
+            if (resolved := resolve_style_value(value, view, background)) is not None
         }
         if (
             "background" in style.properties
@@ -203,10 +220,7 @@ def render_scheme(
         ):
             # add_regions paints the foreground as a fill without a distinct
             # background. Nudge the actual palette color, not its alpha.
-            if region_background is None:
-                background = sublime.ui_info()["color_scheme"]["palette"]["background"]
-                region_background = adjacent_background(background)
-            properties["background"] = region_background
+            properties["background"] = adjacent_background(background)
         rules.append({"name": style.name, "scope": style.scope, **properties})
     scheme = {
         "variables": {},
@@ -222,8 +236,8 @@ def adjacent_background(background: str) -> str:
     return f"{background[:5]}{blue:02x}{background[7:]}"
 
 
-def effective_color_schemes(syntax_name: str) -> list[str]:
-    """Return normalized scheme filenames effective for a syntax."""
+def effective_color_schemes(syntax_name: str) -> dict[str, str]:
+    """Map extension filenames to their source scheme settings."""
     preferences = sublime.load_settings("Preferences.sublime-settings")
     syntax_settings = sublime.load_settings(syntax_name + ".sublime-settings")
 
@@ -240,12 +254,12 @@ def effective_color_schemes(syntax_name: str) -> list[str]:
     else:
         schemes = (color_scheme,)
 
-    return list(dict.fromkeys(
-        normalized
+    return {
+        normalized: scheme
         for scheme in schemes
         if isinstance(scheme, str)
         if (normalized := normalize_scheme_name(scheme))
-    ))
+    }
 
 
 def normalize_scheme_name(color_scheme: str) -> str | None:
@@ -274,7 +288,7 @@ def watch_settings(settings_name: str, keys: Sequence[str]) -> None:
 def schedule_refresh() -> None:
     # Defer once on the UI queue so all settings callbacks, including the
     # GitSavvy color cache invalidation, have completed before colors resolve.
-    enqueue_on_ui(enqueue_scheme_task, refresh)
+    enqueue_on_ui(refresh)
 
 
 class SettingsWatcher:
@@ -287,12 +301,15 @@ class SettingsWatcher:
         self.settings = settings
         self.keys = keys
         self.on_change = on_change
-        self.values = self.current_values()
+        self.values: tuple[object, ...] | None = self.current_values()
         settings.clear_on_change(WATCHER_KEY)
         settings.add_on_change(WATCHER_KEY, self.check_for_changes)
 
     def stop(self) -> None:
         self.settings.clear_on_change(WATCHER_KEY)
+
+    def invalidate(self) -> None:
+        self.values = None
 
     def check_for_changes(self) -> None:
         values = self.current_values()
@@ -312,17 +329,14 @@ def syntax_name_for_view(view: sublime.View) -> str:
     return os.path.splitext(syntax_path.rsplit("/", 1)[-1])[0]
 
 
-def resolve_style_value(value: object) -> object:
+def resolve_style_value(value: object, view: sublime.View, background: str) -> object:
     if isinstance(value, ColorRef):
-        return color_value(value.namespace, value.key)
+        value = color_value(value.namespace, value.key)
+    if value == "background()":
+        return background
+    if isinstance(value, str) and value.startswith("scope(") and value.endswith(")"):
+        return view.style_for_scope(value[6:-1].strip())["foreground"]
     return value
-
-
-def generated_schemes_record() -> tuple[str | None, set[str]]:
-    record = app_state.get(GENERATED_SCHEMES_KEY)
-    if record is None:
-        return None, set()
-    return record["version"], set(record["filenames"])
 
 
 def write_file(path: str, contents: str) -> None:
