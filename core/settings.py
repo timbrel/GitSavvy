@@ -147,13 +147,15 @@ class ProjectFileChanges(sublime_plugin.EventListener):
         sublime.set_timeout(lambda: ProjectSettings.forget_window(window_id))
 
 
-def color_setting(namespace: str, key: str) -> tuple[str | None, bool]:
-    """Return the color and whether it was explicitly configured."""
+def color_setting(scheme_name: str, namespace: str, key: str) -> tuple[str | None, bool]:
+    """Look up one property, keeping explicit null distinct from a missing key."""
     colors = app_settings.get("colors", {})
-    try:
-        return colors[namespace][key], True
-    except KeyError:
-        return read_default_settings()["default_colors"][namespace][key], False
+    if isinstance(colors, dict):
+        for layer in (colors.get(scheme_name), colors.get("*"), colors):
+            group = layer.get(namespace) if isinstance(layer, dict) else None
+            if isinstance(group, dict) and key in group:
+                return group[key], True
+    return read_default_settings()["default_colors"][namespace][key], False
 
 
 @lru_cache(maxsize=1)

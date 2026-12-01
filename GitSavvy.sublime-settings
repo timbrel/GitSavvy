@@ -234,13 +234,26 @@
      */
     "inline_diff_auto_scroll": true,
 
-    // scope(...) uses the foreground of a scope stack in the destination
-    // scheme; background() uses its editor background. Plain Sublime colors,
-    // including var(...) and color(...), are passed through unchanged.
-    // Set a property to null to inherit (for region text with no background
-    // override, GitSavvy supplies a near-identical editor background).
-    // To override a property, copy its namespace and key from default_colors
-    // into colors, e.g. {"log_graph": {"commit_dot_background": "#fff"}}.
+    // Use the scheme filename without its extension, or "*" for all schemes:
+    // "colors": {
+    //     "*":             {"log_graph": {"commit_dot_background": "#991"}},
+    //     "One Dark (SL)": {"log_graph": {"commit_dot_foreground": "#fff"}}
+    // }
+    // Each property is looked up first under the scheme name, then "*", then
+    // the legacy top-level namespace (e.g. "log_graph"). See default_colors
+    // below for the available namespaces and keys.
+    //
+    // Beyond literal color values you can also derive colors from your scheme.
+    //   scope(...) uses the foreground of a scope stack in the destination scheme;
+    //   background() uses its editor background.
+    // Plain Sublime colors, including var(...) and color(...), are passed
+    // through unchanged.
+    //
+    // Omit a key to inherit from the next settings layer. An explicit null
+    // stops lookup. A null rule foreground is left to the color scheme.
+    // With a foreground and a null rule background, GitSavvy uses a color
+    // one RGB step from the editor background so Sublime draws colored text
+    // instead of filling the region with the foreground color.
     "colors": {},
 
     // These are fallback colors. A GitSavvy scope styled in your active

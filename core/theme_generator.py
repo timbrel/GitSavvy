@@ -164,7 +164,7 @@ def refresh() -> None:
     try:
         for filename, source in sources.items():
             probe.settings().set("color_scheme", source)
-            contents[filename] = render_scheme(probe)
+            contents[filename] = render_scheme(probe, os.path.splitext(filename)[0])
     finally:
         window.destroy_output_panel(SCHEME_PROBE_PANEL)
     enqueue_scheme_task(synchronize_color_schemes, contents)
@@ -196,7 +196,7 @@ def synchronize_color_schemes(contents: Mapping[str, str]) -> None:
 
 
 def render_scheme(
-    view: sublime.View, provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
+    view: sublime.View, scheme_name: str, provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
 ) -> str:
     if provided_styles is None:
         provided_styles = _provided_styles.copy()
@@ -212,7 +212,7 @@ def render_scheme(
     rules = []
     for style in styles:
         fallback = fallback_selector(style.scope, scopes)
-        rules.extend(style_rules(style, view, background, fallback))
+        rules.extend(style_rules(style, view, scheme_name, background, fallback))
     scheme = {
         "variables": {},
         "globals": {},
@@ -221,12 +221,12 @@ def render_scheme(
     return DOCUMENTATION_HEADER + json.dumps(scheme, indent=4) + "\n"
 
 
-def style_rules(style: ScopedStyle, view: sublime.View, background: str, fallback: str) -> list[dict]:
+def style_rules(style: ScopedStyle, view: sublime.View, scheme_name: str, background: str, fallback: str) -> list[dict]:
     properties = {}
     explicit = set()
     for key, value in style.properties.items():
         if isinstance(value, ColorRef):
-            value, configured = color_setting(*value)
+            value, configured = color_setting(scheme_name, *value)
             if configured:
                 explicit.add(key)
         properties[key] = resolve_style_value(value, view, background)

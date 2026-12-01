@@ -101,21 +101,30 @@ class TestColorSetting(DeferrableTestCase):
     def tearDown(self) -> None:
         unstub()
 
+    def test_named_property_wins_over_wildcard(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {"log_graph": {"commit_dot_background": "#abc"}},
+            "One Dark (SL)": {"log_graph": {"commit_dot_background": "#123"}},
+        })
+
+        self.assertEqual(color_setting("One Dark (SL)", "log_graph", "commit_dot_background"), ("#123", True))
+        self.assertEqual(color_setting("Other", "log_graph", "commit_dot_background"), ("#abc", True))
+
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
-            color_setting("log_graph", "commit_dot_background"),
+            color_setting("Example", "log_graph", "commit_dot_background"),
             ("#eee", True)
         )
 
     def test_falls_back_to_default_value(self) -> None:
         self.assertEqual(
-            color_setting("log_graph", "path_background"),
+            color_setting("Example", "log_graph", "path_background"),
             ("#99991109", False)
         )
 
     def test_preserves_explicit_falsey_app_value(self) -> None:
         self.assertEqual(
-            color_setting("log_graph", "commit_dot_foreground"),
+            color_setting("Example", "log_graph", "commit_dot_foreground"),
             ("", True)
         )
 

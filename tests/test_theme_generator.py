@@ -41,7 +41,7 @@ class TestThemeGenerator(DeferrableTestCase):
             "selected_item_foreground": "#1f11", "selected_item_background": "#1a1"
         }})
 
-        rendered = theme_generator.render_scheme(self.view, {"graph": [style]})
+        rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [style]})
         scheme = theme_generator.sublime.decode_value(rendered)
 
         self.assertEqual(scheme["rules"], [{
@@ -57,7 +57,7 @@ class TestThemeGenerator(DeferrableTestCase):
         native = "color(var(accent) l(+ 10%))"
         style = ScopedStyle("Marker", "marker", foreground=f"scope({stack})", background=native)
 
-        rendered = theme_generator.render_scheme(self.view, {"test": [style]})
+        rendered = theme_generator.render_scheme(self.view, "Example", {"test": [style]})
         rule, = sublime.decode_value(rendered)["rules"]
         self.assertEqual(rule["foreground"], "#abcdef")
         self.assertEqual(rule["background"], native)
@@ -67,9 +67,9 @@ class TestThemeGenerator(DeferrableTestCase):
             "Marker", "git_savvy.marker",
             foreground="#123", background=ColorRef("test", "background")
         )
-        when(theme_generator).color_setting("test", "background").thenReturn((None, False))
+        when(theme_generator).color_setting("Example", "test", "background").thenReturn((None, False))
 
-        rendered = theme_generator.render_scheme(self.view, {"graph": [style]})
+        rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [style]})
         scheme = theme_generator.sublime.decode_value(rendered)
 
         self.assertEqual(scheme["rules"], [{
@@ -225,7 +225,7 @@ class TestThemeGenerator(DeferrableTestCase):
             "dashboard": {"multiselect_background": "#def"}
         })
 
-        contents = theme_generator.render_scheme(self.view)
+        contents = theme_generator.render_scheme(self.view, "Example")
         scheme = theme_generator.sublime.decode_value(contents)
 
         self.assertTrue(contents.startswith(theme_generator.DOCUMENTATION_HEADER))
@@ -329,6 +329,35 @@ class TestThemeGenerator(DeferrableTestCase):
             dots.append(dot["foreground"])
         self.assertNotEqual(*dots)
 
+    def test_refresh_layers_named_shared_and_legacy_colors_per_property(self) -> None:
+        dot = next(style for style in self.provided_styles["graph"] if style.scope == log_graph_colorize.DOT_SCOPE)
+        theme_generator.provide("graph", [dot])
+        when(app_settings).get("colors", {}).thenReturn({
+            "log_graph": {"commit_dot_background": "#111", "commit_dot_foreground": "#222"},
+            "*": {"log_graph": {"commit_dot_background": "#333"}},
+            "Mariana": {"log_graph": {"commit_dot_foreground": None}},
+        })
+        schemes = {
+            filename: "Packages/Color Scheme - Default/" + filename
+            for filename in ("Breakers.sublime-color-scheme", "Mariana.sublime-color-scheme")
+        }
+        when(theme_generator).effective_color_schemes("graph").thenReturn(schemes)
+        files = {}
+        when(theme_generator).enqueue_scheme_task(...).thenAnswer(lambda fn, contents: files.update(contents))
+
+        theme_generator.start_watchers()
+        theme_generator.refresh()
+
+        for filename, contents in files.items():
+            rule, = sublime.decode_value(contents)["rules"]
+            self.assertEqual(rule["scope"], dot.scope)
+            self.assertEqual(rule["background"], "#333")
+            if filename.startswith("Mariana."):
+                self.assertNotIn("foreground", rule)
+            else:
+                self.assertEqual(rule["foreground"], "#222")
+        self.assertEqual(files.keys(), schemes.keys())
+
     def test_tmtheme_beats_defaults_but_an_explicit_setting_overrides_one_property(self):
         when(app_settings).get("colors", {}).thenReturn({"log_graph": {"path_background": None}})
         window = sublime.active_window()
@@ -352,7 +381,7 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertEqual(expected["background"], "#ffffff")
             filename = base + theme_generator.OUTPUT_EXTENSION
             with open(os.path.join(directory, filename), "w", encoding="utf-8") as file:
-                file.write(theme_generator.render_scheme(panel, self.provided_styles))
+                file.write(theme_generator.render_scheme(panel, base, self.provided_styles))
             yield lambda: style(log_graph_colorize.PATH_SCOPE).get("background") == "#002131"
             self.assertEqual(style(log_graph_colorize.PATH_SCOPE)["foreground"], "#123456")
             dot = style(log_graph_colorize.DOT_SCOPE)
@@ -401,7 +430,7 @@ class TestThemeGenerator(DeferrableTestCase):
         panel = window.create_output_panel(panel_name, unlisted=True)
         self.addCleanup(window.destroy_output_panel, panel_name)
         panel.settings().set("color_scheme", source)
-        rendered = theme_generator.render_scheme(panel, self.provided_styles)
+        rendered = theme_generator.render_scheme(panel, "Mariana", self.provided_styles)
         scheme["rules"].extend(sublime.decode_value(rendered)["rules"])
 
         with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
