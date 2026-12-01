@@ -12,7 +12,7 @@ import sublime
 
 from . import app_state
 from .runtime import enqueue_on_ui
-from .settings import color_value
+from .settings import color_setting
 
 from typing import Callable, Mapping, NamedTuple, Sequence, TypeVar
 from typing_extensions import ParamSpec
@@ -28,10 +28,10 @@ COLOR_SCHEME_SETTINGS = (
 )
 DOCUMENTATION_HEADER = (
     "// Auto-generated; do not edit manually.\n"
-    "// Change the `colors` setting in GitSavvy.sublime-settings instead.\n"
+    "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v3"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
@@ -94,7 +94,7 @@ def provide(syntax_name: str, styles: Sequence[ScopedStyle]) -> None:
 
 
 def start_watchers() -> None:
-    """Watch for changes without regenerating schemes on startup."""
+    """Sync once on install or format change, then watch for changes."""
     global _watchers_started
     if _watchers_started:
         return
@@ -104,6 +104,8 @@ def start_watchers() -> None:
     watch_settings("GitSavvy.sublime-settings", ("colors",))
     for syntax_name in _provided_styles:
         watch_syntax_settings(syntax_name)
+    if app_state.get(GENERATED_SCHEMES_KEY) is None:
+        schedule_refresh()
 
 
 def stop_watchers() -> None:
@@ -206,28 +208,52 @@ def render_scheme(
                 styles.append(style)
 
     background = view.style()["background"]
+    scopes = {style.scope for style in styles}
     rules = []
     for style in styles:
-        properties = {
-            key: resolved
-            for key, value in style.properties.items()
-            if (resolved := resolve_style_value(value, view, background)) is not None
-        }
-        if (
-            "background" in style.properties
-            and "background" not in properties
-            and "foreground" in properties
-        ):
-            # add_regions paints the foreground as a fill without a distinct
-            # background. Nudge the actual palette color, not its alpha.
-            properties["background"] = adjacent_background(background)
-        rules.append({"name": style.name, "scope": style.scope, **properties})
+        fallback = fallback_selector(style.scope, scopes)
+        rules.extend(style_rules(style, view, background, fallback))
     scheme = {
         "variables": {},
         "globals": {},
         "rules": rules,
     }
     return DOCUMENTATION_HEADER + json.dumps(scheme, indent=4) + "\n"
+
+
+def style_rules(style: ScopedStyle, view: sublime.View, background: str, fallback: str) -> list[dict]:
+    properties = {}
+    explicit = set()
+    for key, value in style.properties.items():
+        if isinstance(value, ColorRef):
+            value, configured = color_setting(*value)
+            if configured:
+                explicit.add(key)
+        properties[key] = resolve_style_value(value, view, background)
+
+    if (
+        "background" in properties and properties["background"] is None
+        and properties.get("foreground") is not None
+    ):
+        # add_regions paints the foreground as a fill without a distinct background.
+        properties["background"] = adjacent_background(background)
+
+    rules = []
+    for scope, keys in ((fallback, properties.keys() - explicit), (style.scope, explicit)):
+        colors = {k: v for k, v in properties.items() if k in keys and v is not None}
+        if colors:
+            rules.append({"name": style.name, "scope": scope, **colors})
+    return rules
+
+
+def fallback_selector(scope: str, scopes: set[str]) -> str:
+    # FileBrowser's trick: A - (A - B) matches B but only scores as A.
+    # If the parent is itself a role (e.g. dot vs dot.above), match its
+    # score so our later child fallback beats the base theme's parent rule.
+    # A theme rule for the child still outranks the fallback.
+    parent = scope.rpartition(".")[0]
+    base = parent if parent in scopes else scope.split()[-1].split(".")[0]
+    return f"{base} - ({base} - {scope})"
 
 
 def adjacent_background(background: str) -> str:
@@ -330,8 +356,6 @@ def syntax_name_for_view(view: sublime.View) -> str:
 
 
 def resolve_style_value(value: object, view: sublime.View, background: str) -> object:
-    if isinstance(value, ColorRef):
-        value = color_value(value.namespace, value.key)
     if value == "background()":
         return background
     if isinstance(value, str) and value.startswith("scope(") and value.endswith(")"):

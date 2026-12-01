@@ -239,8 +239,13 @@
     // including var(...) and color(...), are passed through unchanged.
     // Set a property to null to inherit (for region text with no background
     // override, GitSavvy supplies a near-identical editor background).
-    // Omitting a key from your user settings keeps its GitSavvy default.
-    "colors": {
+    // To override a property, copy its namespace and key from default_colors
+    // into colors, e.g. {"log_graph": {"commit_dot_background": "#fff"}}.
+    "colors": {},
+
+    // These are fallback colors. A GitSavvy scope styled in your active
+    // color scheme beats these defaults; explicit colors use the full scope.
+    "default_colors": {
         "log_graph": {
             "selected_item_foreground": "scope(constant.other.git.branch.special.git-savvy)",
             "selected_item_background": null,

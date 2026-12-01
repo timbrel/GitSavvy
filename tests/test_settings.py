@@ -5,7 +5,7 @@ from GitSavvy.core.settings import (
     ProjectFileChanges,
     ProjectSettings,
     app_settings,
-    color_value,
+    color_setting,
     read_default_settings,
 )
 from GitSavvy.tests.mockito import mock, unstub, verify, when
@@ -16,7 +16,7 @@ class TestReadDefaultSettings(DeferrableTestCase):
         settings = read_default_settings()
 
         self.assertEqual(
-            settings["colors"]["log_graph"]["commit_dot_background"],
+            settings["default_colors"]["log_graph"]["commit_dot_background"],
             "scope(string.other.issue.git-savvy)"
         )
 
@@ -79,7 +79,7 @@ class TestProjectSettings(DeferrableTestCase):
         self.assertIsNot(ProjectSettings(window), project_settings)
 
 
-class TestColorValue(DeferrableTestCase):
+class TestColorSetting(DeferrableTestCase):
     def setUp(self) -> None:
         app_colors = {
             "log_graph": {
@@ -96,27 +96,27 @@ class TestColorValue(DeferrableTestCase):
         }
 
         when(app_settings).get("colors", {}).thenReturn(app_colors)
-        when(settings).read_default_settings().thenReturn({"colors": default_settings})
+        when(settings).read_default_settings().thenReturn({"default_colors": default_settings})
 
     def tearDown(self) -> None:
         unstub()
 
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
-            color_value("log_graph", "commit_dot_background"),
-            "#eee"
+            color_setting("log_graph", "commit_dot_background"),
+            ("#eee", True)
         )
 
     def test_falls_back_to_default_value(self) -> None:
         self.assertEqual(
-            color_value("log_graph", "path_background"),
-            "#99991109"
+            color_setting("log_graph", "path_background"),
+            ("#99991109", False)
         )
 
     def test_preserves_explicit_falsey_app_value(self) -> None:
         self.assertEqual(
-            color_value("log_graph", "commit_dot_foreground"),
-            ""
+            color_setting("log_graph", "commit_dot_foreground"),
+            ("", True)
         )
 
 

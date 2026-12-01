@@ -147,13 +147,13 @@ class ProjectFileChanges(sublime_plugin.EventListener):
         sublime.set_timeout(lambda: ProjectSettings.forget_window(window_id))
 
 
-def color_value(namespace: str, key: str) -> str | None:
+def color_setting(namespace: str, key: str) -> tuple[str | None, bool]:
+    """Return the color and whether it was explicitly configured."""
     colors = app_settings.get("colors", {})
-    default_settings = read_default_settings()["colors"]
     try:
-        return colors[namespace][key]
+        return colors[namespace][key], True
     except KeyError:
-        return default_settings[namespace][key]
+        return read_default_settings()["default_colors"][namespace][key], False
 
 
 @lru_cache(maxsize=1)
