@@ -80,6 +80,38 @@ class TestThemeGenerator(DeferrableTestCase):
         self.assertEqual(rule["foreground"], "#abcdef")
         self.assertEqual(rule["background"], native)
 
+    def test_sublime_adjusts_sampled_graph_colors(self):
+        graph = "git-savvy.graph meta.content.git_savvy.graph meta.graph.branch-art"
+        dot = graph + " keyword.graph.commit.git-savvy"
+        path = graph + " punctuation.other.git-savvy.graph.graph-line"
+        when(app_settings).get("colors", {}).thenReturn({"log_graph": {
+            "commit_dot": {"background": f"color(scope({dot}) s(+ 25%))"},
+            "path": {"foreground": f"color(scope({path}) blend(background() 50%))"},
+        }})
+        window = sublime.active_window()
+        panel = window.create_output_panel("gs_color_modifier_test", unlisted=True)
+        self.addCleanup(window.destroy_output_panel, "gs_color_modifier_test")
+        with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
+            base = os.path.basename(directory)
+            filename = base + ".tmTheme"
+            source = f"Packages/User/{base}/{filename}"
+            with open(os.path.join(directory, filename), "wb") as file:
+                plistlib.dump({"settings": [
+                    {"settings": {"background": "#000000", "foreground": "#ffffff"}},
+                    {"scope": dot, "settings": {"foreground": "#996666"}},
+                    {"scope": path, "settings": {"foreground": "#4488cc"}},
+                ]}, file)
+            yield lambda: source in sublime.find_resources(filename)
+            panel.settings().set("color_scheme", source)
+            styles = [s for s in self.provided_styles["graph"] if s.role in ("commit_dot", "path")]
+            rendered = theme_generator.render_scheme(panel, base, {"graph": styles})
+            self.assertNotIn("scope(", rendered)
+            with open(os.path.join(directory, base + theme_generator.OUTPUT_EXTENSION), "w", encoding="utf-8") as file:
+                file.write(rendered)
+            yield lambda: panel.style_for_scope(log_graph_colorize.PATH_SCOPE)["foreground"] == "#224466"
+            # Increasing HSL saturation leaves the hue and lightness of the dot intact.
+            self.assertEqual(panel.style_for_scope(log_graph_colorize.DOT_SCOPE)["background"], "#b94646")
+
     def test_null_background_uses_a_neighbor_of_the_palette_background(self) -> None:
         style = ScopedStyle("Marker", "git_savvy.marker", "log_graph", "selected_item")
         when(self.view).style_for_scope("constant.other.git.branch.special.git-savvy").thenReturn({

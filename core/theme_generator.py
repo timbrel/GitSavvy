@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
+import re
 import tempfile
 import traceback
 
@@ -360,12 +361,19 @@ def syntax_name_for_view(view: sublime.View) -> str:
     return os.path.splitext(syntax_path.rsplit("/", 1)[-1])[0]
 
 
+SCHEME_SAMPLE = re.compile(r"(?<![\w.-])(?:scope\(([^()]*)\)|background\(\))")
+
+
 def resolve_style_value(value: object, view: sublime.View, background: str) -> object:
-    if value == "background()":
-        return background
-    if isinstance(value, str) and value.startswith("scope(") and value.endswith(")"):
-        return view.style_for_scope(value[6:-1].strip())["foreground"]
-    return value
+    if not isinstance(value, str):
+        return value
+
+    def sample(match: re.Match[str]) -> str:
+        scope = match[1]
+        return background if scope is None else view.style_for_scope(scope.strip())["foreground"]
+
+    # Substitute only our samples. Sublime resolves var() and evaluates the adjusters.
+    return SCHEME_SAMPLE.sub(sample, value)
 
 
 def write_file(path: str, contents: str) -> None:

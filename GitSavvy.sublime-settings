@@ -251,7 +251,12 @@
     // Beyond literal color values you can also derive colors from your scheme.
     //   scope(...) samples a scope's foreground;
     //   background() samples the editor background.
-    // Native colors, var(...) and color(...) pass through.
+    // You can also derive colors by using Sublime's color functions, e.g.
+    //   color(#faa s(+ 5%))
+    //   color(scope(keyword.graph.commit.git-savvy) s(+ 25%))
+    //   color(scope(string.other.issue.git-savvy) blend(background() 50%))
+    // GitSavvy substitutes the sampled colors; Sublime resolves var(...) and
+    // applies the color adjusters.
     // Omit a property to inherit; null stops lookup. For region highlights
     // with a foreground but no background, GitSavvy uses a near-identical
     // editor background so Sublime draws colored text rather than a fill.
