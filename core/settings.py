@@ -147,15 +147,35 @@ class ProjectFileChanges(sublime_plugin.EventListener):
         sublime.set_timeout(lambda: ProjectSettings.forget_window(window_id))
 
 
-def color_setting(scheme_name: str, namespace: str, key: str) -> tuple[str | None, bool]:
-    """Look up one property, keeping explicit null distinct from a missing key."""
+def color_setting(
+    scheme_name: str, namespace: str, role: str, prop: str
+) -> tuple[str | None, bool]:
+    """Resolve one rule property and report whether it came from user settings."""
     colors = app_settings.get("colors", {})
-    if isinstance(colors, dict):
-        for layer in (colors.get(scheme_name), colors.get("*"), colors):
-            group = layer.get(namespace) if isinstance(layer, dict) else None
-            if isinstance(group, dict) and key in group:
-                return group[key], True
-    return read_default_settings()["default_colors"][namespace][key], False
+    if not isinstance(colors, dict):
+        colors = {}
+    defaults = read_default_settings()["default_colors"]
+    legacy_key = legacy_color_key(role, prop)
+    for layer in (colors.get(scheme_name), colors.get("*"), colors, defaults):
+        if not isinstance(layer, dict):
+            continue
+        configured = layer is not defaults
+        for group in (layer.get(namespace), layer.get("*")):
+            if not isinstance(group, dict):
+                continue
+            props = group.get(role)
+            if isinstance(props, dict) and prop in props:
+                return props[prop], configured
+            if configured and legacy_key in group:
+                return group[legacy_key], True
+    return None, False
+
+
+def legacy_color_key(role: str, prop: str) -> str:
+    # The old multiselect "foreground" meant marker fill, not text color.
+    if role == "multiselect":
+        prop = {"foreground": "background", "background": "foreground"}.get(prop, prop)
+    return role + "_" + prop
 
 
 @lru_cache(maxsize=1)

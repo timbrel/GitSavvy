@@ -16,7 +16,7 @@ class TestReadDefaultSettings(DeferrableTestCase):
         settings = read_default_settings()
 
         self.assertEqual(
-            settings["default_colors"]["log_graph"]["commit_dot_background"],
+            settings["default_colors"]["log_graph"]["commit_dot"]["background"],
             "scope(string.other.issue.git-savvy)"
         )
 
@@ -89,9 +89,8 @@ class TestColorSetting(DeferrableTestCase):
         }
         default_settings = {
             "log_graph": {
-                "commit_dot_background": "#991",
-                "commit_dot_foreground": "#9911",
-                "path_background": "#99991109",
+                "commit_dot": {"background": "#991", "foreground": "#9911"},
+                "path": {"background": "#99991109"},
             }
         }
 
@@ -107,24 +106,60 @@ class TestColorSetting(DeferrableTestCase):
             "One Dark (SL)": {"log_graph": {"commit_dot_background": "#123"}},
         })
 
-        self.assertEqual(color_setting("One Dark (SL)", "log_graph", "commit_dot_background"), ("#123", True))
-        self.assertEqual(color_setting("Other", "log_graph", "commit_dot_background"), ("#abc", True))
+        self.assertEqual(
+            color_setting("One Dark (SL)", "log_graph", "commit_dot", "background"),
+            ("#123", True)
+        )
+        self.assertEqual(
+            color_setting("Other", "log_graph", "commit_dot", "background"),
+            ("#abc", True)
+        )
+
+    def test_shared_role_overrides_and_legacy_multiselect_keys(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {
+                "*": {"multiselect": {"foreground": "#111", "background": "#222"}},
+                "diff": {"multiselect_foreground": "#abc"},
+                "dashboard": {
+                    "multiselect_background": "#ddd",
+                    "multiselect": {"foreground": None},
+                },
+            },
+            "Mariana": {"*": {"multiselect": {"background": "#fff"}}},
+        })
+
+        self.assertEqual(
+            color_setting("Example", "diff", "multiselect", "foreground"),
+            ("#111", True)
+        )
+        self.assertEqual(
+            color_setting("Example", "diff", "multiselect", "background"),
+            ("#abc", True)
+        )
+        self.assertEqual(
+            color_setting("Example", "dashboard", "multiselect", "foreground"),
+            (None, True)
+        )
+        self.assertEqual(
+            color_setting("Mariana", "diff", "multiselect", "background"),
+            ("#fff", True)
+        )
 
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
-            color_setting("Example", "log_graph", "commit_dot_background"),
+            color_setting("Example", "log_graph", "commit_dot", "background"),
             ("#eee", True)
         )
 
     def test_falls_back_to_default_value(self) -> None:
         self.assertEqual(
-            color_setting("Example", "log_graph", "path_background"),
+            color_setting("Example", "log_graph", "path", "background"),
             ("#99991109", False)
         )
 
     def test_preserves_explicit_falsey_app_value(self) -> None:
         self.assertEqual(
-            color_setting("Example", "log_graph", "commit_dot_foreground"),
+            color_setting("Example", "log_graph", "commit_dot", "foreground"),
             ("", True)
         )
 

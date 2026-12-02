@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 import sublime
 from sublime_plugin import TextCommand
 
-from ..theme_generator import ColorRef, ScopedStyle, provide
+from ..theme_generator import ScopedStyle, provide
 from . import multi_selector
 from . import util as interface_util
 from ..runtime import enqueue_on_worker
@@ -50,8 +50,8 @@ for syntax_name in ("branch", "rebase", "remotes", "status", "tags"):
         ScopedStyle(
             "GitSavvy Multiselect Marker",
             multi_selector.MULTISELECT_SCOPES["dashboard"],
-            background=ColorRef("dashboard", "multiselect_foreground"),
-            foreground=ColorRef("dashboard", "multiselect_background")
+            namespace="dashboard",
+            role="multiselect"
         )
     ])
 

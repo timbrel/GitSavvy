@@ -48,7 +48,7 @@ from ..ui_mixins.quick_panel import show_branch_panel
 
 from ..utils import add_selection_to_jump_history, flash, focus_view
 from GitSavvy.core import app_state
-from ..theme_generator import ColorRef, ScopedStyle, provide
+from ..theme_generator import FLASH_STYLE, ScopedStyle, provide
 
 
 __all__ = (
@@ -88,47 +88,55 @@ SELECTED_ITEM_SCOPE = 'git_savvy.graph.selected_item'
 NO_FILTERS = ([], "", "")  # type: Tuple[List[str], str, str]
 
 provide("graph", [
+    FLASH_STYLE,
     ScopedStyle(
         "GitSavvy Selected Graph Item",
         SELECTED_ITEM_SCOPE,
-        foreground=ColorRef("log_graph", "selected_item_foreground"),
-        background=ColorRef("log_graph", "selected_item_background")
+        namespace="log_graph",
+        role="selected_item"
     ),
     ScopedStyle(
         "GitSavvy Highlighted Commit Dot",
         colorize.DOT_SCOPE,
-        background=ColorRef("log_graph", "commit_dot_background"),
-        foreground=ColorRef("log_graph", "commit_dot_foreground")
+        namespace="log_graph",
+        role="commit_dot"
     ),
     ScopedStyle(
         "GitSavvy Highlighted Path Char",
         colorize.PATH_SCOPE,
-        background=ColorRef("log_graph", "path_background"),
-        foreground=ColorRef("log_graph", "path_foreground")
+        namespace="log_graph",
+        role="path"
     ),
     ScopedStyle(
         "GitSavvy Highlighted Commit Dot Above",
         colorize.DOT_ABOVE_SCOPE,
-        background=ColorRef("log_graph", "commit_dot_above_background"),
-        foreground=ColorRef("log_graph", "commit_dot_above_foreground")
+        namespace="log_graph",
+        role="commit_dot_above"
     ),
     ScopedStyle(
         "GitSavvy Highlighted Path Char Above",
         colorize.PATH_ABOVE_SCOPE,
-        background=ColorRef("log_graph", "path_above_background"),
-        foreground=ColorRef("log_graph", "path_above_foreground")
+        namespace="log_graph",
+        role="path_above"
     ),
     ScopedStyle(
         "GitSavvy Highlighted Matching Commit",
         colorize.MATCHING_COMMIT_SCOPE,
-        background=ColorRef("log_graph", "matching_commit_background"),
-        foreground=ColorRef("log_graph", "matching_commit_foreground")
+        namespace="log_graph",
+        role="matching_commit"
     ),
     ScopedStyle(
         "GitSavvy Multiselect Marker",
         multi_selector.MULTISELECT_SCOPES["graph"],
-        background=ColorRef("log_graph", "multiselect_foreground"),
-        foreground=ColorRef("log_graph", "multiselect_background")
+        namespace="log_graph",
+        role="multiselect"
+    ),
+    ScopedStyle(
+        "GitSavvy Autosquash Hint",
+        "string.other.rebase-hint.git-savvy",
+        namespace="log_graph",
+        role="autosquash_hint",
+        is_syntax=True
     )
 ])
 

@@ -13,6 +13,7 @@ import sublime
 from . import app_state
 from .runtime import enqueue_on_ui
 from .settings import color_setting
+from .utils import FLASH_SCOPE
 
 from typing import Callable, Mapping, NamedTuple, Sequence, TypeVar
 from typing_extensions import ParamSpec
@@ -31,7 +32,7 @@ DOCUMENTATION_HEADER = (
     "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v3"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v4"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
@@ -60,25 +61,20 @@ def report_scheme_task_error(future: Future[T]) -> None:
         traceback.print_exception(type(error), error, error.__traceback__)
 
 
-class ColorRef(NamedTuple):
+class ScopedStyle(NamedTuple):
+    name: str
+    scope: str
     namespace: str
-    key: str
+    role: str
+    is_syntax: bool = False
 
 
-class ScopedStyle:
-    def __init__(self, name: str, scope: str, **properties: object) -> None:
-        self.name = name
-        self.scope = scope
-        self.properties = properties
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, ScopedStyle):
-            return NotImplemented
-        return (
-            self.name == other.name
-            and self.scope == other.scope
-            and self.properties == other.properties
-        )
+FLASH_STYLE = ScopedStyle(
+    "GitSavvy Region Flash",
+    FLASH_SCOPE,
+    namespace="*",
+    role="flash"
+)
 
 
 def provide(syntax_name: str, styles: Sequence[ScopedStyle]) -> None:
@@ -221,26 +217,35 @@ def render_scheme(
     return DOCUMENTATION_HEADER + json.dumps(scheme, indent=4) + "\n"
 
 
-def style_rules(style: ScopedStyle, view: sublime.View, scheme_name: str, background: str, fallback: str) -> list[dict]:
+def style_rules(
+    style: ScopedStyle, view: sublime.View, scheme_name: str, background: str, fallback: str
+) -> list[dict]:
     properties = {}
     explicit = set()
-    for key, value in style.properties.items():
-        if isinstance(value, ColorRef):
-            value, configured = color_setting(scheme_name, *value)
-            if configured:
-                explicit.add(key)
-        properties[key] = resolve_style_value(value, view, background)
+    keys = ["foreground", "background"]
+    if style.is_syntax:
+        keys.append("font_style")
+    for key in keys:
+        value, configured = color_setting(scheme_name, style.namespace, style.role, key)
+        if configured:
+            explicit.add(key)
+        properties[key] = (
+            value
+            if key == "font_style"
+            else resolve_style_value(value, view, background)
+        )
 
     if (
-        "background" in properties and properties["background"] is None
-        and properties.get("foreground") is not None
+        not style.is_syntax
+        and properties["background"] is None
+        and properties["foreground"] is not None
     ):
         # add_regions paints the foreground as a fill without a distinct background.
         properties["background"] = adjacent_background(background)
 
     rules = []
-    for scope, keys in ((fallback, properties.keys() - explicit), (style.scope, explicit)):
-        colors = {k: v for k, v in properties.items() if k in keys and v is not None}
+    for scope, rule_keys in ((fallback, properties.keys() - explicit), (style.scope, explicit)):
+        colors = {k: v for k, v in properties.items() if k in rule_keys and v is not None}
         if colors:
             rules.append({"name": style.name, "scope": scope, **colors})
     return rules

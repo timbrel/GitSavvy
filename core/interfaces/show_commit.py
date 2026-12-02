@@ -19,6 +19,7 @@ from ..runtime import ensure_on_ui, enqueue_on_worker
 from ..text_helper import TextRange
 from ..types import FullHash, FullPath, ShortHash
 from ..caches import Cache, cached_until_focus_switch
+from ..theme_generator import FLASH_STYLE, provide
 from ..utils import flash, flash_regions, focus_view
 from ..view import create_scratch_view, replace_view_content
 
@@ -48,6 +49,8 @@ from GitSavvy.core.base_commands import GsCommand, Args, Kont, GsTextCommand, Gs
 
 SUBLIME_SUPPORTS_REGION_ANNOTATIONS = int(sublime.version()) >= 4050
 SHOW_COMMIT_TITLE = "SHOW-COMMIT: {}"
+
+provide("show_commit", [FLASH_STYLE])
 
 
 def compute_identifier_for_view(view):
@@ -435,7 +438,8 @@ class GsShowCommitCopyCommitMessageHelper(EventListener):
         return "noop"
 
 
-def set_clipboard_and_flash(view, text, regions):
-    # type: (sublime.View, str, Sequence[sublime.Region]) -> None
+def set_clipboard_and_flash(
+    view: sublime.View, text: str, regions: Sequence[sublime.Region]
+) -> None:
     sublime.set_clipboard(text)
     flash_regions(view, regions)

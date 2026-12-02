@@ -234,60 +234,73 @@
      */
     "inline_diff_auto_scroll": true,
 
-    // Use the scheme filename without its extension, or "*" for all schemes:
+    // Overrides are grouped by scheme filename (without extension), then view,
+    // then role. "*" at the first level means all schemes; at the second, all
+    // views that use the role. View names are log_graph, diff, commit and
+    // dashboard. Copy feedback uses one shared flash role under "*".
     // "colors": {
-    //     "*":             {"log_graph": {"commit_dot_background": "#991"}},
-    //     "One Dark (SL)": {"log_graph": {"commit_dot_foreground": "#fff"}}
+    //     "*": {"*": {"multiselect": {"background": "#0af"}}},
+    //     "One Dark (SL)": {"log_graph": {
+    //         "autosquash_hint": {"foreground": "#111", "background": "#ff08"}
+    //     }}
     // }
-    // Each property is looked up first under the scheme name, then "*", then
-    // the legacy top-level namespace (e.g. "log_graph"). See default_colors
-    // below for the available namespaces and keys.
+    // Each property uses the named scheme before "*", and within a scheme
+    // the named view before "*". Old top-level view settings and flat keys
+    // (e.g. commit_dot_background) still work.
     //
     // Beyond literal color values you can also derive colors from your scheme.
-    //   scope(...) uses the foreground of a scope stack in the destination scheme;
-    //   background() uses its editor background.
-    // Plain Sublime colors, including var(...) and color(...), are passed
-    // through unchanged.
-    //
-    // Omit a key to inherit from the next settings layer. An explicit null
-    // stops lookup. A null rule foreground is left to the color scheme.
-    // With a foreground and a null rule background, GitSavvy uses a color
-    // one RGB step from the editor background so Sublime draws colored text
-    // instead of filling the region with the foreground color.
+    //   scope(...) samples a scope's foreground;
+    //   background() samples the editor background.
+    // Native colors, var(...) and color(...) pass through.
+    // Omit a property to inherit; null stops lookup. For region highlights
+    // with a foreground but no background, GitSavvy uses a near-identical
+    // editor background so Sublime draws colored text rather than a fill.
+    // Syntax-backed roles also accept Sublime's font_style (e.g. "bold glow").
     "colors": {},
 
-    // These are fallback colors. A GitSavvy scope styled in your active
-    // color scheme beats these defaults; explicit colors use the full scope.
+    // Fallbacks only: a color scheme's own role-specific rule wins.
     "default_colors": {
+        "*": {
+            "flash": {
+                "foreground": "background()",
+                "background": "scope(string.other.issue.git-savvy)"
+            },
+            "multiselect": {
+                "foreground": "background()",
+                "background": "scope(entity.name.function)"
+            }
+        },
         "log_graph": {
-            "selected_item_foreground": "scope(constant.other.git.branch.special.git-savvy)",
-            "selected_item_background": null,
-            "commit_dot_foreground": "background()",
-            "commit_dot_background": "scope(string.other.issue.git-savvy)",
-            "path_foreground": "scope(string.other.issue.git-savvy)",
-            "path_background": null,
-            "commit_dot_above_foreground": "scope(storage.type.time.git-savvy)",
-            "commit_dot_above_background": null,
-            "path_above_foreground": "scope(string.other.issue.git-savvy)",
-            "path_above_background": null,
-            "matching_commit_foreground": "background()",
-            "matching_commit_background": "scope(entity.name.function)",
-            // For multiselect markers, "foreground" means the prominent marker
-            // color and "background" the contrasting text color.
-            "multiselect_foreground": "scope(entity.name.function)",
-            "multiselect_background": "background()"
-        },
-        "diff": {
-            "multiselect_foreground": "scope(entity.name.function)",
-            "multiselect_background": "background()"
-        },
-        "commit": {
-            "multiselect_foreground": "scope(entity.name.function)",
-            "multiselect_background": "background()"
-        },
-        "dashboard": {
-            "multiselect_foreground": "scope(entity.name.function)",
-            "multiselect_background": "background()"
+            "selected_item": {
+                "foreground": "scope(constant.other.git.branch.special.git-savvy)",
+                "background": null
+            },
+            "commit_dot": {
+                "foreground": "background()",
+                "background": "scope(string.other.issue.git-savvy)"
+            },
+            "path": {
+                "foreground": "scope(string.other.issue.git-savvy)",
+                "background": null
+            },
+            "commit_dot_above": {
+                "foreground": "scope(storage.type.time.git-savvy)",
+                "background": null
+            },
+            "path_above": {
+                "foreground": "scope(string.other.issue.git-savvy)",
+                "background": null
+            },
+            "matching_commit": {
+                "foreground": "background()",
+                "background": "scope(entity.name.function)"
+            },
+            // Use the same default colors as the highlighted dot. Leave the
+            // font and the trailing ! to the color scheme.
+            "autosquash_hint": {
+                "foreground": "background()",
+                "background": "scope(string.other.issue.git-savvy)"
+            }
         }
     },
 

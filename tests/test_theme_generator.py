@@ -11,7 +11,7 @@ from unittesting import DeferrableTestCase
 from GitSavvy.core import theme_generator
 from GitSavvy.core.interfaces import log_graph_colorize
 from GitSavvy.core.settings import app_settings
-from GitSavvy.core.theme_generator import ColorRef, ScopedStyle
+from GitSavvy.core.theme_generator import ScopedStyle
 from GitSavvy.core.view import replace_view_content
 from GitSavvy.tests.mockito import mock, unstub, when
 
@@ -31,6 +31,21 @@ class TestThemeGenerator(DeferrableTestCase):
         theme_generator._provided_styles.clear()
         theme_generator._provided_styles.update(self.provided_styles)
         unstub()
+
+    def test_graph_and_show_commit_share_one_flash_rule(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "Example": {"*": {"flash": {"foreground": "#fff", "background": "#369"}}}
+        })
+        styles = {}
+        for syntax in ("graph", "show_commit"):
+            flash, = (s for s in self.provided_styles[syntax] if s.role == "flash")
+            styles[syntax] = [flash]
+
+        rendered = theme_generator.render_scheme(self.view, "Example", styles)
+        rule, = sublime.decode_value(rendered)["rules"]
+        self.assertEqual(rule["scope"], "git_savvy.flash")
+        self.assertEqual(rule["foreground"], "#fff")
+        self.assertEqual(rule["background"], "#369")
 
     def test_graph_selected_item_style_uses_its_own_colors(self) -> None:
         style = next(
@@ -55,7 +70,10 @@ class TestThemeGenerator(DeferrableTestCase):
         stack = "source.python meta.function.python entity.name.function"
         when(self.view).style_for_scope(stack).thenReturn({"foreground": "#abcdef"})
         native = "color(var(accent) l(+ 10%))"
-        style = ScopedStyle("Marker", "marker", foreground=f"scope({stack})", background=native)
+        style = marker_style()
+        when(app_settings).get("colors", {}).thenReturn({
+            "test": {"marker": {"foreground": f"scope({stack})", "background": native}}
+        })
 
         rendered = theme_generator.render_scheme(self.view, "Example", {"test": [style]})
         rule, = sublime.decode_value(rendered)["rules"]
@@ -63,11 +81,10 @@ class TestThemeGenerator(DeferrableTestCase):
         self.assertEqual(rule["background"], native)
 
     def test_null_background_uses_a_neighbor_of_the_palette_background(self) -> None:
-        style = ScopedStyle(
-            "Marker", "git_savvy.marker",
-            foreground="#123", background=ColorRef("test", "background")
-        )
-        when(theme_generator).color_setting("Example", "test", "background").thenReturn((None, False))
+        style = ScopedStyle("Marker", "git_savvy.marker", "log_graph", "selected_item")
+        when(self.view).style_for_scope("constant.other.git.branch.special.git-savvy").thenReturn({
+            "foreground": "#123"
+        })
 
         rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [style]})
         scheme = theme_generator.sublime.decode_value(rendered)
@@ -214,15 +231,14 @@ class TestThemeGenerator(DeferrableTestCase):
     def test_rendered_scheme_contains_all_resolved_styles(self) -> None:
         dashboard_style = ScopedStyle(
             "Dashboard Marker",
-            "git_savvy.dashboard.multiselect",
-            foreground=ColorRef("dashboard", "multiselect_background")
+            "git_savvy.dashboard.multiselect", "dashboard", "multiselect"
         )
         theme_generator.provide("status", [dashboard_style])
         theme_generator.provide("tags", [dashboard_style])
         theme_generator.provide("graph", [marker_style()])
         when(app_settings).get("colors", {}).thenReturn({
-            "test": {"marker": "#abc"},
-            "dashboard": {"multiselect_background": "#def"}
+            "test": {"marker": {"foreground": "#abc", "background": "#222"}},
+            "dashboard": {"multiselect_foreground": "#345", "multiselect_background": "#def"}
         })
 
         contents = theme_generator.render_scheme(self.view, "Example")
@@ -236,11 +252,13 @@ class TestThemeGenerator(DeferrableTestCase):
                 "name": "Dashboard Marker",
                 "scope": "git_savvy.dashboard.multiselect",
                 "foreground": "#def",
+                "background": "#345",
             },
             {
                 "name": "Marker",
                 "scope": "git-savvy.graph git_savvy.marker",
                 "foreground": "#abc",
+                "background": "#222",
             },
         ])
 
@@ -325,7 +343,8 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertNotEqual(dot["background"], dot["foreground"])
             self.assertEqual(theme_generator.adjacent_background(dot["foreground"]), path["background"])
             for rule in rules.values():
-                self.assertRegex(rule["foreground"], r"^#[0-9a-fA-F]{6}$")
+                if "foreground" in rule:
+                    self.assertRegex(rule["foreground"], r"^#[0-9a-fA-F]{6}$")
             dots.append(dot["foreground"])
         self.assertNotEqual(*dots)
 
@@ -373,6 +392,8 @@ class TestThemeGenerator(DeferrableTestCase):
                     {"scope": "git_savvy.graph.path_char",
                      "settings": {"foreground": "#123456", "background": "#fff"}},
                     {"scope": "git_savvy.graph.path_char.above", "settings": {"foreground": "#1199dd"}},
+                    {"scope": "string.other.rebase-hint.git-savvy",
+                     "settings": {"foreground": "#111", "background": "#ff08"}},
                 ]}, file)
             yield lambda: source in sublime.find_resources(base + ".tmTheme")
             panel.settings().set("color_scheme", source)
@@ -392,9 +413,59 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertEqual(above["background"], "#002131")
             self.assertEqual(above["foreground"], style("storage.type.time.git-savvy")["foreground"])
             self.assertNotIn("background", style("git_savvy.graph.unrelated"))
+            hint = style("string.other.rebase-hint.git-savvy")
+            self.assertEqual(hint["foreground"], "#111111")
+            self.assertFalse(hint["bold"])
+
+    def test_autosquash_styles_the_words_but_not_the_exclamation_marks(self):
+        hint, = (s for s in self.provided_styles["graph"] if s.role == "autosquash_hint")
+        when(app_settings).get("colors", {}).thenReturn({
+            "Example": {"log_graph": {
+                "autosquash_hint": {
+                    "foreground": "#123456", "background": None, "font_style": "bold glow"
+                }
+            }}
+        })
+        rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [hint]})
+        rule, = sublime.decode_value(rendered)["rules"]
+        self.assertNotIn("background", rule)
+        self.assertEqual(rule["font_style"], "bold glow")
+
+        window = sublime.active_window()
+        view = window.new_file()
+        view.set_scratch(True)
+        self.addCleanup(view.close)
+        view.assign_syntax("Packages/GitSavvy/syntax/graph.sublime-syntax")
+        graph = (
+            "\n  REPO: test\n\n"
+            "* abc1234 fixup! first\n"
+            "* def5678 squash! second\n"
+            "* abc5678 amend! third\n"
+        )
+        view.run_command("append", {"characters": graph})
+        user_dir = os.path.join(sublime.packages_path(), "User")
+        with tempfile.TemporaryDirectory(dir=user_dir) as directory:
+            filename = "AutosquashTest.hidden-color-scheme"
+            resource = f"Packages/User/{os.path.basename(directory)}/{filename}"
+            with open(os.path.join(directory, filename), "w", encoding="utf-8") as file:
+                file.write(rendered)
+            yield lambda: resource in sublime.find_resources(filename)
+            view.settings().set("color_scheme", resource)
+            for word in ("fixup", "squash", "amend"):
+                token = view.find(word, 0)
+                for pt in range(token.a, token.b):
+                    style = view.style_for_scope(view.scope_name(pt))
+                    self.assertEqual(style["foreground"], "#123456")
+                    self.assertTrue(style["bold"])
+                self.assertTrue(view.match_selector(token.b, "punctuation.string.end.git-savvy"))
+                bang = view.style_for_scope(view.scope_name(token.b))
+                self.assertNotEqual(bang["foreground"], "#123456")
 
     def test_editing_the_source_in_place_updates_a_scope_color(self):
-        theme_generator.provide("graph", [ScopedStyle("Dot", "marker", background="scope(string.other)")])
+        theme_generator.provide("graph", [marker_style()])
+        when(app_settings).get("colors", {}).thenReturn({
+            "test": {"marker": {"background": "scope(string.other)"}}
+        })
         sampled = []
         with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
             filename = "GraphRefreshTest.sublime-color-scheme"
@@ -502,8 +573,4 @@ class WatchableSettings(dict):
 
 
 def marker_style() -> ScopedStyle:
-    return ScopedStyle(
-        "Marker",
-        "git-savvy.graph git_savvy.marker",
-        foreground=ColorRef("test", "marker")
-    )
+    return ScopedStyle("Marker", "git-savvy.graph git_savvy.marker", "test", "marker")

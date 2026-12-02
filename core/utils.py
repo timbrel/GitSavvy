@@ -144,25 +144,20 @@ def flash(view, message):
         window.status_message(message)
 
 
-HIGHLIGHT_REGION_KEY = "GS.flashs.{}"
-DURATION = 0.4
-STYLE = {"scope": "git_savvy.graph.dot", "flags": sublime.RegionFlags.NO_UNDO}
+FLASH_SCOPE = "git_savvy.flash"
 
 
-def flash_regions(view, regions, key="default"):
-    # type: (sublime.View, Sequence[sublime.Region], str) -> None
-    region_key = HIGHLIGHT_REGION_KEY.format(key)
-    view.add_regions(region_key, regions, **STYLE)  # type: ignore[arg-type]
-
-    sublime.set_timeout(
-        runtime.throttled_by_key((view.id(), region_key), erase_regions, view, region_key),
-        int(DURATION * 1000)
+def flash_regions(
+    view: sublime.View, regions: Sequence[sublime.Region], key: str = "default"
+) -> None:
+    region_key = "GS.flashs.{}".format(key)
+    view.add_regions(
+        region_key, list(regions), scope=FLASH_SCOPE, flags=sublime.RegionFlags.NO_UNDO
     )
-
-
-def erase_regions(view, region_key):
-    # type: (sublime.View, str) -> None
-    view.erase_regions(region_key)
+    sublime.set_timeout(
+        runtime.throttled_by_key((view.id(), region_key), view.erase_regions, region_key),
+        400
+    )
 
 
 def yes_no_switch(name, value):

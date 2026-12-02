@@ -20,7 +20,7 @@ from ..ui_mixins.quick_panel import LogHelperMixin
 from ..utils import focus_view, safe_open, super_key
 from ..view import replace_view_content
 from . import util as interface_util
-from ..theme_generator import ColorRef, ScopedStyle, provide
+from ..theme_generator import ScopedStyle, provide
 
 
 __all__ = (
@@ -87,8 +87,8 @@ provide("make_commit", [
     ScopedStyle(
         "GitSavvy Multiselect Marker",
         multi_selector.MULTISELECT_SCOPES["commit"],
-        background=ColorRef("commit", "multiselect_foreground"),
-        foreground=ColorRef("commit", "multiselect_background")
+        namespace="commit",
+        role="multiselect"
     )
 ])
 
