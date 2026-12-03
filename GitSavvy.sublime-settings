@@ -257,9 +257,10 @@
     //   color(scope(string.other.issue.git-savvy) blend(background() 50%))
     // GitSavvy substitutes the sampled colors; Sublime resolves var(...) and
     // applies the color adjusters.
-    // As a region's background, a bare background() uses a near-identical
-    // editor background so Sublime draws colored text rather than a fill.
     // Omit a property to inherit; null stops lookup without emitting a color.
+    // If no setting supplies a region's background, it defaults to background().
+    // In that position, background() uses a near-identical editor background
+    // so Sublime draws colored text rather than a fill.
     // Syntax-backed roles also accept Sublime's font_style (e.g. "bold glow").
     "colors": {},
 
@@ -277,24 +278,20 @@
         },
         "log_graph": {
             "selected_item": {
-                "foreground": "scope(constant.other.git.branch.special.git-savvy)",
-                "background": "background()"
+                "foreground": "scope(constant.other.git.branch.special.git-savvy)"
             },
             "commit_dot": {
                 "foreground": "background()",
                 "background": "scope(string.other.issue.git-savvy)"
             },
             "path": {
-                "foreground": "scope(string.other.issue.git-savvy)",
-                "background": "background()"
+                "foreground": "scope(string.other.issue.git-savvy)"
             },
             "commit_dot_above": {
-                "foreground": "scope(storage.type.time.git-savvy)",
-                "background": "background()"
+                "foreground": "scope(storage.type.time.git-savvy)"
             },
             "path_above": {
-                "foreground": "scope(string.other.issue.git-savvy)",
-                "background": "background()"
+                "foreground": "scope(string.other.issue.git-savvy)"
             },
             "matching_commit": {
                 "foreground": "background()",

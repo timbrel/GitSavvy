@@ -227,10 +227,14 @@ def style_rules(
     if style.is_syntax:
         keys.append("font_style")
     for key in keys:
-        value, configured = color_setting(scheme_name, style.namespace, style.role, key)
+        region_background = key == "background" and not style.is_syntax
+        value, configured = color_setting(
+            scheme_name, style.namespace, style.role, key,
+            default="background()" if region_background else None
+        )
         if configured:
             explicit.add(key)
-        if key == "background" and not style.is_syntax and value == "background()":
+        if region_background and value == "background()":
             # add_regions paints the foreground as a fill without a distinct background.
             properties[key] = adjacent_background(background)
         elif key == "font_style":

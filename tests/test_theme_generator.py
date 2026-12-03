@@ -112,7 +112,7 @@ class TestThemeGenerator(DeferrableTestCase):
             # Increasing HSL saturation leaves the hue and lightness of the dot intact.
             self.assertEqual(panel.style_for_scope(log_graph_colorize.DOT_SCOPE)["background"], "#b94646")
 
-    def test_default_region_background_uses_a_neighbor_of_the_palette_background(self) -> None:
+    def test_omitted_region_background_uses_a_neighbor_of_the_palette_background(self) -> None:
         style = ScopedStyle("Marker", "git_savvy.marker", "log_graph", "selected_item")
         when(self.view).style_for_scope("constant.other.git.branch.special.git-savvy").thenReturn({
             "foreground": "#123"

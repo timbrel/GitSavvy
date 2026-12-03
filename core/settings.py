@@ -148,7 +148,7 @@ class ProjectFileChanges(sublime_plugin.EventListener):
 
 
 def color_setting(
-    scheme_name: str, namespace: str, role: str, prop: str
+    scheme_name: str, namespace: str, role: str, prop: str, *, default: str | None = None
 ) -> tuple[str | None, bool]:
     """Resolve one rule property and report whether it came from user settings."""
     colors = app_settings.get("colors", {})
@@ -168,7 +168,7 @@ def color_setting(
                 return props[prop], configured
             if configured and legacy_key in group:
                 return group[legacy_key], True
-    return None, False
+    return default, False
 
 
 def legacy_color_key(role: str, prop: str) -> str:
