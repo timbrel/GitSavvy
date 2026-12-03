@@ -234,6 +234,7 @@
      */
     "inline_diff_auto_scroll": true,
 
+    // A color scheme's role-specific rule wins over these settings and defaults.
     // Overrides are grouped by scheme filename (without extension), then view,
     // then role. "*" at the first level means all schemes; at the second, all
     // views that use the role. View names are log_graph, diff, commit and

@@ -43,7 +43,7 @@ class TestThemeGenerator(DeferrableTestCase):
 
         rendered = theme_generator.render_scheme(self.view, "Example", styles)
         rule, = sublime.decode_value(rendered)["rules"]
-        self.assertEqual(rule["scope"], "git_savvy.flash")
+        self.assertEqual(rule["scope"], "git_savvy - (git_savvy - git_savvy.flash)")
         self.assertEqual(rule["foreground"], "#fff")
         self.assertEqual(rule["background"], "#369")
 
@@ -61,7 +61,7 @@ class TestThemeGenerator(DeferrableTestCase):
 
         self.assertEqual(scheme["rules"], [{
             "name": "GitSavvy Selected Graph Item",
-            "scope": "git_savvy.graph.selected_item",
+            "scope": "git_savvy - (git_savvy - git_savvy.graph.selected_item)",
             "foreground": "#1f11",
             "background": "#1a1"
         }])
@@ -293,13 +293,13 @@ class TestThemeGenerator(DeferrableTestCase):
         self.assertEqual(scheme["rules"], [
             {
                 "name": "Dashboard Marker",
-                "scope": "git_savvy.dashboard.multiselect",
+                "scope": "git_savvy - (git_savvy - git_savvy.dashboard.multiselect)",
                 "foreground": "#def",
                 "background": "#345",
             },
             {
                 "name": "Marker",
-                "scope": "git-savvy.graph git_savvy.marker",
+                "scope": "git_savvy - (git_savvy - git-savvy.graph git_savvy.marker)",
                 "foreground": "#abc",
                 "background": "#222",
             },
@@ -412,7 +412,7 @@ class TestThemeGenerator(DeferrableTestCase):
 
         for filename, contents in files.items():
             rule, = sublime.decode_value(contents)["rules"]
-            self.assertEqual(rule["scope"], dot.scope)
+            self.assertEqual(rule["scope"], "git_savvy - (git_savvy - git_savvy.graph.dot)")
             self.assertEqual(rule["background"], "#333")
             if filename.startswith("Mariana."):
                 self.assertNotIn("foreground", rule)
@@ -420,9 +420,10 @@ class TestThemeGenerator(DeferrableTestCase):
                 self.assertEqual(rule["foreground"], "#222")
         self.assertEqual(files.keys(), schemes.keys())
 
-    def test_tmtheme_beats_defaults_but_an_explicit_setting_overrides_one_property(self):
+    def test_tmtheme_beats_explicit_settings_and_inherits_missing_syntax_properties(self):
         when(app_settings).get("colors", {}).thenReturn({"log_graph": {
-            "path_background": "background()"
+            "path_background": "background()",
+            "autosquash_hint": {"foreground": "#f77", "font_style": "bold"}
         }})
         window = sublime.active_window()
         panel = window.create_output_panel("gs_dot_test", unlisted=True)
@@ -448,7 +449,8 @@ class TestThemeGenerator(DeferrableTestCase):
             filename = base + theme_generator.OUTPUT_EXTENSION
             with open(os.path.join(directory, filename), "w", encoding="utf-8") as file:
                 file.write(theme_generator.render_scheme(panel, base, self.provided_styles))
-            yield lambda: style(log_graph_colorize.PATH_SCOPE).get("background") == "#002131"
+            yield lambda: style("string.other.rebase-hint.git-savvy")["bold"]
+            self.assertEqual(style(log_graph_colorize.PATH_SCOPE)["background"], "#ffffff")
             self.assertEqual(style(log_graph_colorize.PATH_SCOPE)["foreground"], "#123456")
             dot = style(log_graph_colorize.DOT_SCOPE)
             self.assertEqual(dot["background"], expected["background"])
@@ -460,7 +462,7 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertNotIn("background", style("git_savvy.graph.unrelated"))
             hint = style("string.other.rebase-hint.git-savvy")
             self.assertEqual(hint["foreground"], "#111111")
-            self.assertFalse(hint["bold"])
+            self.assertTrue(hint["bold"])
 
     def test_autosquash_styles_the_words_but_not_the_exclamation_marks(self):
         hint, = (s for s in self.provided_styles["graph"] if s.role == "autosquash_hint")

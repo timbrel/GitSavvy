@@ -108,11 +108,11 @@ class TestColorSetting(DeferrableTestCase):
 
         self.assertEqual(
             color_setting("One Dark (SL)", "log_graph", "commit_dot", "background"),
-            ("#123", True)
+            "#123"
         )
         self.assertEqual(
             color_setting("Other", "log_graph", "commit_dot", "background"),
-            ("#abc", True)
+            "#abc"
         )
 
     def test_shared_role_overrides_and_legacy_multiselect_keys(self) -> None:
@@ -130,37 +130,37 @@ class TestColorSetting(DeferrableTestCase):
 
         self.assertEqual(
             color_setting("Example", "diff", "multiselect", "foreground"),
-            ("#111", True)
+            "#111"
         )
         self.assertEqual(
             color_setting("Example", "diff", "multiselect", "background"),
-            ("#abc", True)
+            "#abc"
         )
         self.assertEqual(
             color_setting("Example", "dashboard", "multiselect", "foreground"),
-            (None, True)
+            None
         )
         self.assertEqual(
             color_setting("Mariana", "diff", "multiselect", "background"),
-            ("#fff", True)
+            "#fff"
         )
 
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
             color_setting("Example", "log_graph", "commit_dot", "background"),
-            ("#eee", True)
+            "#eee"
         )
 
     def test_falls_back_to_default_value(self) -> None:
         self.assertEqual(
             color_setting("Example", "log_graph", "path", "background"),
-            ("#99991109", False)
+            "#99991109"
         )
 
     def test_preserves_explicit_falsey_app_value(self) -> None:
         self.assertEqual(
             color_setting("Example", "log_graph", "commit_dot", "foreground"),
-            ("", True)
+            ""
         )
 
 

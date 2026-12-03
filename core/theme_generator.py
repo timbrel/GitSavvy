@@ -33,7 +33,7 @@ DOCUMENTATION_HEADER = (
     "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v5"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v6"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
@@ -208,8 +208,10 @@ def render_scheme(
     scopes = {style.scope for style in styles}
     rules = []
     for style in styles:
-        fallback = fallback_selector(style.scope, scopes)
-        rules.extend(style_rules(style, view, scheme_name, background, fallback))
+        colors = style_properties(style, view, scheme_name, background)
+        if colors:
+            selector = fallback_selector(style.scope, scopes)
+            rules.append({"name": style.name, "scope": selector, **colors})
     scheme = {
         "variables": {},
         "globals": {},
@@ -218,22 +220,21 @@ def render_scheme(
     return DOCUMENTATION_HEADER + json.dumps(scheme, indent=4) + "\n"
 
 
-def style_rules(
-    style: ScopedStyle, view: sublime.View, scheme_name: str, background: str, fallback: str
-) -> list[dict]:
+def style_properties(
+    style: ScopedStyle, view: sublime.View, scheme_name: str, background: str
+) -> dict:
     properties = {}
-    explicit = set()
     keys = ["foreground", "background"]
     if style.is_syntax:
         keys.append("font_style")
     for key in keys:
         region_background = key == "background" and not style.is_syntax
-        value, configured = color_setting(
+        value = color_setting(
             scheme_name, style.namespace, style.role, key,
             default="background()" if region_background else None
         )
-        if configured:
-            explicit.add(key)
+        if value is None:
+            continue
         if region_background and value == "background()":
             # add_regions paints the foreground as a fill without a distinct background.
             properties[key] = adjacent_background(background)
@@ -242,12 +243,7 @@ def style_rules(
         else:
             properties[key] = resolve_style_value(value, view, background)
 
-    rules = []
-    for scope, rule_keys in ((fallback, properties.keys() - explicit), (style.scope, explicit)):
-        colors = {k: v for k, v in properties.items() if k in rule_keys and v is not None}
-        if colors:
-            rules.append({"name": style.name, "scope": scope, **colors})
-    return rules
+    return properties
 
 
 def fallback_selector(scope: str, scopes: set[str]) -> str:
