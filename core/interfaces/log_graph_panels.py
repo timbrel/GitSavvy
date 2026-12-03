@@ -4,7 +4,7 @@ from itertools import chain
 import os
 
 import sublime
-from sublime_plugin import ListInputHandler, TextCommand
+from sublime_plugin import EventListener, ListInputHandler, TextCommand
 
 from ..commands.checkout import branch_ref
 from ..fns import filter_
@@ -16,32 +16,44 @@ from ..runtime import enqueue_on_ui
 __all__ = (
     "gs_log_graph_edit_branches",
     "gs_log_graph_edit_files",
+    "GraphPickerListener",
 )
 
 
-class gs_log_graph_edit_branches(TextCommand, GitCommand):
-    # Keep input() and run() on the same instance, as for the file picker.
+# GsTextCommand clones instances in run_; input() and run() must share state.
+class GraphPickerCommand(TextCommand, GitCommand):
+    def show_picker(self, args: dict) -> None:
+        if window := self.view.window():
+            window.run_command("show_overlay", {
+                "overlay": "command_palette",
+                "command": self.name(),
+                "args": args
+            })
+
+    def is_enabled(self) -> bool:
+        return bool(self.view.settings().get("git_savvy.log_graph_view"))
+
+    def input_description(self) -> str:
+        return " "
+
+
+class gs_log_graph_edit_branches(GraphPickerCommand):
     _input_handler: GraphBranchesInputHandler | None = None
 
     def run(
         self, edit: sublime.Edit, branch: str | None = None,
-        selected_index: int = 0, action: str = "toggle_choice", keep_all_mode: bool = False
+        selected_index: int = 0, action: str = "toggle_choice", keep_all_mode: bool = False,
+        reopen: bool = False
     ) -> None:
         view = self.view
         if branch is None:
-            window = view.window()
-            assert window
-            window.run_command("show_overlay", {
-                "overlay": "command_palette",
-                "command": "gs_log_graph_edit_branches",
-                "args": {"selected_index": selected_index}
-            })
+            self.show_picker({"selected_index": selected_index})
             return
 
         handler, self._input_handler = self._input_handler, None
         if handler is None:
             handler = GraphBranchesInputHandler(self)
-            handler.list_items()
+            handler.load_refs()
         branch = handler.resolve_branch(branch)
         settings = view.settings()
         choices = handler.choices
@@ -70,20 +82,17 @@ class gs_log_graph_edit_branches(TextCommand, GitCommand):
         settings.set("git_savvy.log_graph_view.overview", False)
         view.run_command("gs_log_graph_refresh", {"assume_complete_redraw": True})
         if handler.keep_open:
-            next_refs = handler.ordered_refs(choices)
-            enqueue_on_ui(view.run_command, "gs_log_graph_edit_branches", {
-                "selected_index": next_refs.index(branch) if branch in next_refs else 0
-            })
-
-    def is_enabled(self) -> bool:
-        return bool(self.view.settings().get("git_savvy.log_graph_view"))
-
-    def input_description(self) -> str:
-        return " "
+            handler.keep_open = False
+            handler.choices = choices
+            handler.subset = subset
+            handler.selected_index = handler.refs.index(branch)
+            self._input_handler = handler
+            enqueue_on_ui(self.show_picker, {"reopen": True})
 
     def input(self, args: dict) -> GraphBranchesInputHandler | None:
         if "branch" not in args:
-            self._input_handler = GraphBranchesInputHandler(self, args.get("selected_index", 0))
+            if not args.get("reopen") or self._input_handler is None:
+                self._input_handler = GraphBranchesInputHandler(self, args.get("selected_index", 0))
             return self._input_handler
         return None
 
@@ -92,20 +101,15 @@ def toggle_ref(refs: list[str], ref: str) -> list[str]:
     return [r for r in refs if r != ref] if ref in refs else refs + [ref]
 
 
-class gs_log_graph_edit_files(TextCommand, GitCommand):
-    # GsTextCommand clones instances in run_; input() and run() must share state.
+class gs_log_graph_edit_files(GraphPickerCommand):
     _input_handler: GraphFilesInputHandler | None = None
 
-    def run(self, edit: sublime.Edit, path: str | None = None, selected_index: int = -1) -> None:
+    def run(
+        self, edit: sublime.Edit, path: str | None = None, selected_index: int = -1, reopen: bool = False
+    ) -> None:
         view = self.view
         if path is None:
-            window = view.window()
-            assert window
-            window.run_command("show_overlay", {
-                "overlay": "command_palette",
-                "command": "gs_log_graph_edit_files",
-                "args": {"selected_index": selected_index}
-            })
+            self.show_picker({"selected_index": selected_index})
             return
 
         handler, self._input_handler = self._input_handler, None
@@ -120,20 +124,16 @@ class gs_log_graph_edit_files(TextCommand, GitCommand):
             settings.set("git_savvy.log_graph_view.filters", "")
         view.run_command("gs_log_graph_refresh", {"assume_complete_redraw": bool(next_paths)})
         if handler and handler.keep_open:
-            idx = handler.paths.index(path)
-            enqueue_on_ui(view.run_command, "gs_log_graph_edit_files", {
-                "selected_index": max(0, idx - 1) if unselect else next_paths.index(path)
-            })
-
-    def is_enabled(self) -> bool:
-        return bool(self.view.settings().get("git_savvy.log_graph_view"))
-
-    def input_description(self) -> str:
-        return " "
+            handler.keep_open = False
+            handler.selected_paths = next_paths
+            handler.selected_index = handler.paths.index(path)
+            self._input_handler = handler
+            enqueue_on_ui(self.show_picker, {"reopen": True})
 
     def input(self, args: dict) -> GraphFilesInputHandler | None:
         if "path" not in args:
-            self._input_handler = GraphFilesInputHandler(self, args.get("selected_index", -1))
+            if not args.get("reopen") or self._input_handler is None:
+                self._input_handler = GraphFilesInputHandler(self, args.get("selected_index", -1))
             return self._input_handler
         return None
 
@@ -150,33 +150,53 @@ class gs_log_graph_edit_files(TextCommand, GitCommand):
         return list(filter_(output.split("\0")))
 
 
-class GraphFilesInputHandler(ListInputHandler):
+class GraphPickerInputHandler(ListInputHandler):
+    command: gs_log_graph_edit_files | gs_log_graph_edit_branches
+    query = ""
+    keep_open = False
+
+    def initial_text(self) -> str:
+        if window := self.command.view.window():
+            graph_picker_inputs[window] = None
+        return self.query
+
+    def initial_selection(self) -> list[tuple[int, int]]:
+        end = len(self.query)
+        return [(end, end)]
+
+    def want_event(self) -> bool:
+        return True
+
+    def confirm(self, value: str, event: dict) -> None:
+        modifiers = event.get("modifier_keys", {})
+        self.keep_open = modifiers.get("ctrl", False) or modifiers.get("primary", False)
+        if window := self.command.view.window():
+            view = graph_picker_inputs.pop(window, None)
+            if self.keep_open and view:
+                self.query = view.substr(sublime.Region(0, view.size()))
+
+    def cancel(self) -> None:
+        self.command._input_handler = None
+        if window := self.command.view.window():
+            graph_picker_inputs.pop(window, None)
+            # Backspace can pop the input back to the general command palette.
+            # Close it after Sublime has finished removing the input handler.
+            enqueue_on_ui(window.run_command, "hide_overlay")
+
+
+class GraphFilesInputHandler(GraphPickerInputHandler):
     def __init__(self, command: gs_log_graph_edit_files, selected_index: int = -1) -> None:
-        self.command = command
+        self.command: gs_log_graph_edit_files = command
         self.selected_index = selected_index
         self.paths: list[str] = []
         self.selected_paths: list[str] = []
-        self.keep_open = False
 
     def name(self) -> str:
         return "path"
 
-    # def placeholder(self) -> str:
-    #     return "Filter by path"
-
     def list_items(self) -> tuple[list[sublime.ListInputItem], int]:
-        view = self.command.view
-        settings = view.settings()
-        files = self.command.list_controlled_files(view.change_count())
-        self.selected_paths = (
-            settings.get("git_savvy.log_graph_view.paths", [])
-            if settings.get("git_savvy.log_graph_view.apply_filters")
-            else []
-        )
-        self.paths = self.selected_paths + sorted(
-            path for path in chain(files, {os.path.dirname(f) for f in files})
-            if path and path not in self.selected_paths
-        )
+        if not self.paths:
+            self.load_paths()
         items = [
             sublime.ListInputItem(
                 (
@@ -192,42 +212,50 @@ class GraphFilesInputHandler(ListInputHandler):
             items.append(sublime.ListInputItem("There are no files available.", None))
         return items, self.selected_index
 
+    def load_paths(self) -> None:
+        view = self.command.view
+        settings = view.settings()
+        files = self.command.list_controlled_files(view.change_count())
+        self.selected_paths = (
+            settings.get("git_savvy.log_graph_view.paths", [])
+            if settings.get("git_savvy.log_graph_view.apply_filters")
+            else []
+        )
+        self.paths = self.selected_paths + sorted(
+            path for path in chain(files, {os.path.dirname(f) for f in files})
+            if path and path not in self.selected_paths
+        )
+
     def preview(self, value: str | None) -> str:
         action = "unselect" if value in self.selected_paths else "select"
         return f"[ctrl+enter] to {action}, [enter] to also close"
 
-    def want_event(self) -> bool:
-        return True
-
     def validate(self, value: str | None, event: dict | None = None) -> bool:
         return value in self.paths
 
-    def confirm(self, value: str, event: dict) -> None:
-        modifiers = event.get("modifier_keys", {})
-        self.keep_open = modifiers.get("ctrl", False) or modifiers.get("primary", False)
 
-    def cancel(self) -> None:
-        self.command._input_handler = None
-        if window := self.command.view.window():
-            # Backspace can pop the input back to the general command palette.
-            # Close it after Sublime has finished removing the input handler.
-            enqueue_on_ui(window.run_command, "hide_overlay")
-
-
-class GraphBranchesInputHandler(ListInputHandler):
+class GraphBranchesInputHandler(GraphPickerInputHandler):
     def __init__(self, command: gs_log_graph_edit_branches, selected_index: int = 0) -> None:
-        self.command = command
+        self.command: gs_log_graph_edit_branches = command
         self.selected_index = selected_index
         self.branches: dict[str, Branch] = {}
         self.refs: list[str] = []
         self.choices: list[str] = []
         self.subset: list[str] = []
-        self.keep_open = False
 
     def name(self) -> str:
         return "branch"
 
     def list_items(self) -> tuple[list[sublime.ListInputItem], int]:
+        if not self.refs:
+            self.load_refs()
+        upstreams = self.upstreams_for(self.subset)
+        items = [self.branch_item(ref, upstreams) for ref in self.refs]
+        if not items:
+            items.append(sublime.ListInputItem("There are no branches available.", None))
+        return items, self.selected_index
+
+    def load_refs(self) -> None:
         branches = sorted(
             self.command.get_branches(),
             key=lambda b: (-b.committerdate, b.canonical_name, b.is_remote)
@@ -243,30 +271,13 @@ class GraphBranchesInputHandler(ListInputHandler):
             ]
         ))
         self.refs = self.ordered_refs(self.choices)
-        upstreams = self.upstreams_for(self.subset)
-        items = [self.branch_item(ref, upstreams) for ref in self.refs]
-        if not items:
-            items.append(sublime.ListInputItem("There are no branches available.", None))
-        return items, self.selected_index
 
     def preview(self, value: str | None) -> str:
         action = "remove" if value in self.choices else "add"
         return f"[ctrl+enter] to {action}, [enter] to also close"
 
-    def want_event(self) -> bool:
-        return True
-
     def validate(self, value: str | None, event: dict | None = None) -> bool:
         return value in self.refs
-
-    def confirm(self, value: str, event: dict) -> None:
-        modifiers = event.get("modifier_keys", {})
-        self.keep_open = modifiers.get("ctrl", False) or modifiers.get("primary", False)
-
-    def cancel(self) -> None:
-        self.command._input_handler = None
-        if window := self.command.view.window():
-            enqueue_on_ui(window.run_command, "hide_overlay")
 
     def ordered_refs(self, selected: list[str]) -> list[str]:
         refs = (["HEAD"] if selected else []) + list(self.branches) + [
@@ -314,3 +325,17 @@ class GraphBranchesInputHandler(ListInputHandler):
                 branch.relative_committerdate if branch else ""
             )))
         )
+
+
+# A key exists only while a graph picker is open in that window.
+graph_picker_inputs: dict[sublime.Window, sublime.View | None] = {}
+
+
+class GraphPickerListener(EventListener):
+    def on_activated(self, view: sublime.View) -> None:
+        if graph_picker_inputs and view.element() == "command_palette:input":
+            if (window := view.window()) and window in graph_picker_inputs:
+                graph_picker_inputs[window] = view
+
+    def on_pre_close_window(self, window: sublime.Window) -> None:
+        graph_picker_inputs.pop(window, None)

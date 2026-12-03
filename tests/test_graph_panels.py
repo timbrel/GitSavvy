@@ -90,23 +90,32 @@ class TestGraphBranchInput(DeferrableTestCase):
         verify(panels, times=0).enqueue_on_ui(...)
 
     @p.expand([("ctrl",), ("primary",)])
-    def test_modifier_enter_keeps_the_same_row_selected(self, modifier: str) -> None:
-        self.select("refs/heads/main", modifier)
+    def test_modifier_enter_changes_the_checkmark_without_moving_rows(self, modifier: str) -> None:
+        ref = "refs/heads/main"
+        handler = self.handler()
+        opening_order = list(handler.refs)
+        row = opening_order.index(ref)
+        for checkmark in (True, False, True):
+            handler.confirm(ref, {"modifier_keys": {modifier: True}})
+            self.command.run(None, branch=ref)
+            handler = self.command.input({"reopen": True})
+            items, selected_index = handler.list_items()
+            self.assertEqual([item.value for item in items], opening_order)
+            self.assertEqual(selected_index, row)
+            self.assertEqual(items[row].text.startswith("✓"), checkmark)
 
-        verify(self.view).run_command("gs_log_graph_edit_branches", {"selected_index": 0})
+        verify(self.window, times=3).run_command("show_overlay", {
+            "overlay": "command_palette", "command": "gs_log_graph_edit_branches", "args": {"reopen": True}
+        })
+        verify(self.command, times=1).get_branches()
+        self.assertEqual(self.handler().refs[0], ref)
 
-    @p.expand([
-        (["main", "topic"], "refs/heads/topic", 2),
-        (["main"], "refs/heads/main", 2),
-        (["main@{1}"], "main@{1}", 0)
-    ])
-    def test_unselect_keeps_focus_on_the_moved_item(
-        self, selected: list[str], ref: str, index: int
-    ) -> None:
-        self.set_selected(selected)
-        self.select(ref, "ctrl")
-
-        verify(self.view).run_command("gs_log_graph_edit_branches", {"selected_index": index})
+    def test_removing_a_revision_keeps_it_available_until_the_picker_closes(self) -> None:
+        self.set_selected(["main@{1}"])
+        self.select("main@{1}", "ctrl")
+        items, row = self.command.input({"reopen": True}).list_items()
+        self.assertEqual(items[row].text, "main@{1}")
+        self.assertNotIn("main@{1}", self.handler().refs)
 
     def test_unselect_keeps_a_shared_upstream(self) -> None:
         self.set_selected(["main", "topic"])
@@ -212,13 +221,12 @@ class TestGraphBranchInput(DeferrableTestCase):
 
     def test_head_can_be_selected_alongside_branches_and_removed_independently(self) -> None:
         self.set_selected(["topic"])
-        self.select("HEAD", "ctrl")
+        self.select("HEAD")
 
         self.assertEqual(self.selected(), ["refs/heads/topic", "HEAD"])
         self.assertEqual(self.handler().refs[:2], ["HEAD", "refs/heads/topic"])
         self.assertEqual(self.handler().refs.count("HEAD"), 1)
         self.assertEqual(self.upstreams(), ["refs/remotes/origin/main"])
-        verify(self.view).run_command("gs_log_graph_edit_branches", {"selected_index": 0})
 
         self.select("HEAD")
         self.assertEqual(self.selected(), ["refs/heads/topic"])
@@ -490,7 +498,7 @@ class TestGraphFileInput(DeferrableTestCase):
 
     @p.expand([
         ("src", "ctrl", 0),
-        ("src/main.py", "ctrl", 1),
+        ("src/main.py", "ctrl", 2),
         ("README.md", "primary", 1)
     ])
     def test_ctrl_enter_toggles_and_reopens(
@@ -498,14 +506,20 @@ class TestGraphFileInput(DeferrableTestCase):
     ) -> None:
         self.set_paths(["src"])
         handler = self.handler()
+        opening_order = list(handler.paths)
         handler.confirm(path, {"modifier_keys": {modifier: True}})
         self.command.run(None, path=path)
 
-        self.assertEqual(
-            path in self.settings.get("git_savvy.log_graph_view.paths"), path != "src"
-        )
-        verify(self.view).run_command("gs_log_graph_edit_files", {"selected_index": selected_index})
-        self.assertIsNone(self.command._input_handler)
+        verify(self.window).run_command("show_overlay", {
+            "overlay": "command_palette", "command": "gs_log_graph_edit_files", "args": {"reopen": True}
+        })
+        items, row = self.command.input({"reopen": True}).list_items()
+        self.assertEqual([item.value for item in items], opening_order)
+        self.assertEqual(row, selected_index)
+        self.assertEqual(items[row].text.startswith("✓"), path != "src")
+        verify(self.command, times=1).list_controlled_files(0)
+        if path != "src":
+            self.assertEqual(self.handler().paths[:2], ["src", path])
 
     def test_selecting_with_disabled_filters_starts_fresh(self) -> None:
         self.set_paths(["src"], active=False)
@@ -579,6 +593,37 @@ class TestGraphInputPalettes(DeferrableTestCase):
 
         self.window.run_command("select")
         yield lambda: self.view.settings().get(f"git_savvy.log_graph_view.{setting}") == [value]
+
+    @p.expand([
+        ("gs_log_graph_edit_branches", panels.GraphBranchesInputHandler, "branches", "refs/heads/"),
+        ("gs_log_graph_edit_files", panels.GraphFilesInputHandler, "paths", "")
+    ])
+    def test_palette_keeps_the_query_and_toggled_row(self, command, handler, setting, prefix):
+        class CtrlEnterHandler(handler):
+            def confirm(self, value, event):
+                super().confirm(value, {"modifier_keys": {"ctrl": True}})
+
+        getattr(when(panels), handler.__name__)(...).thenAnswer(CtrlEnterHandler)
+        paths = ["a", "topic-a", "topic-b"]
+        when(gs_log_graph_edit_files).list_controlled_files(...).thenReturn(paths)
+        when(panels.gs_log_graph_edit_branches).get_branches().thenReturn([branch(p) for p in paths])
+        self.view.run_command(command)
+        yield lambda: bool(self.previews)
+        self.window.run_command("insert", {"characters": "top"})
+        yield lambda: self.previews[-1] == prefix + "topic-a"
+        self.window.run_command("move", {"by": "lines", "forward": True})
+        yield lambda: self.previews[-1] == prefix + "topic-b"
+
+        self.previews.clear()
+        self.window.run_command("select")
+        yield lambda: bool(self.previews) and self.view.settings().get(f"git_savvy.log_graph_view.{setting}")
+        self.assertEqual(self.previews[-1], prefix + "topic-b")
+        yield lambda: panels.graph_picker_inputs.get(self.window) is not None
+        input_view = panels.graph_picker_inputs[self.window]
+        assert input_view is not None
+        self.assertEqual(input_view.substr(sublime.Region(0, input_view.size())), "top")
+        self.window.run_command("insert", {"characters": "ic"})
+        self.assertEqual(input_view.substr(sublime.Region(0, input_view.size())), "topic")
 
 
 def branch(
