@@ -5,9 +5,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
+import plistlib
 import re
 import tempfile
 import traceback
+from xml.parsers.expat import ExpatError
 
 import sublime
 
@@ -33,7 +35,7 @@ DOCUMENTATION_HEADER = (
     "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v6"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v7"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
@@ -161,7 +163,7 @@ def refresh() -> None:
     try:
         for filename, source in sources.items():
             probe.settings().set("color_scheme", source)
-            contents[filename] = render_scheme(probe, os.path.splitext(filename)[0])
+            contents[filename] = render_scheme(probe, source)
     finally:
         window.destroy_output_panel(SCHEME_PROBE_PANEL)
     enqueue_scheme_task(synchronize_color_schemes, contents)
@@ -193,7 +195,9 @@ def synchronize_color_schemes(contents: Mapping[str, str]) -> None:
 
 
 def render_scheme(
-    view: sublime.View, scheme_name: str, provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
+    view: sublime.View,
+    source: str,
+    provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
 ) -> str:
     if provided_styles is None:
         provided_styles = _provided_styles.copy()
@@ -204,10 +208,17 @@ def render_scheme(
             if style not in styles:
                 styles.append(style)
 
+    scheme_name = os.path.splitext(os.path.basename(source))[0]
+    selectors = scheme_selectors(source, scheme_name)
     background = view.style()["background"]
     scopes = {style.scope for style in styles}
     rules = []
     for style in styles:
+        # Even a fallback background changes a foreground-only region from fill to ink.
+        if not style.is_syntax and any(
+            sublime.score_selector(style.scope, selector) for selector in selectors
+        ):
+            continue
         colors = style_properties(style, view, scheme_name, background)
         if colors:
             selector = fallback_selector(style.scope, scopes)
@@ -220,10 +231,43 @@ def render_scheme(
     return DOCUMENTATION_HEADER + json.dumps(scheme, indent=4) + "\n"
 
 
+def scheme_selectors(source: str, scheme_name: str) -> set[str]:
+    """Read authored selectors without feeding our last extension back into the probe."""
+    filename = scheme_name + OUTPUT_EXTENSION
+    resources = [
+        path for path in sublime.find_resources(filename)
+        if path != "Packages/User/GitSavvy/" + filename
+    ]
+    if source.lower().endswith(".tmtheme"):
+        if source.startswith("Packages/"):
+            resources.append(source)
+        else:
+            resources.extend(sublime.find_resources(source))
+
+    selectors: set[str] = set()
+    for path in resources:
+        try:
+            if path.lower().endswith(".tmtheme"):
+                scheme = plistlib.loads(sublime.load_binary_resource(path))
+                rules = scheme.get("settings", [])
+            else:
+                scheme = sublime.decode_value(sublime.load_resource(path))
+                rules = scheme.get("rules", [])
+            selectors.update(
+                r["scope"] for r in rules if isinstance(r.get("scope"), str)
+            )
+        except (
+            OSError, ValueError, AttributeError, TypeError, plistlib.InvalidFileException,
+            ExpatError
+        ) as e:
+            print(f"GitSavvy: could not read color scheme {path}: {e}")
+    return selectors
+
+
 def style_properties(
     style: ScopedStyle, view: sublime.View, scheme_name: str, background: str
-) -> dict:
-    properties = {}
+) -> dict[str, object]:
+    properties: dict[str, object] = {}
     keys = ["foreground", "background"]
     if style.is_syntax:
         keys.append("font_style")
@@ -248,12 +292,12 @@ def style_properties(
 
 def fallback_selector(scope: str, scopes: set[str]) -> str:
     # FileBrowser's trick: A - (A - B) matches B but only scores as A.
-    # If the parent is itself a role (e.g. dot vs dot.above), match its
-    # score so our later child fallback beats the base theme's parent rule.
-    # A theme rule for the child still outranks the fallback.
-    parent = scope.rpartition(".")[0]
-    base = parent if parent in scopes else scope.split()[-1].split(".")[0]
-    return f"{base} - ({base} - {scope})"
+    base = scope.split()[-1].split(".")[0]
+    selector = f"{base} - ({base} - {scope})"
+    # A dot fallback must not supply a background to a scheme's dot.above fill.
+    for child in sorted(s for s in scopes if s.startswith(scope + ".")):
+        selector += " - " + child
+    return selector
 
 
 def adjacent_background(background: str) -> str:

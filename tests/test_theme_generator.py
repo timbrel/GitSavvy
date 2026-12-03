@@ -104,7 +104,7 @@ class TestThemeGenerator(DeferrableTestCase):
             yield lambda: source in sublime.find_resources(filename)
             panel.settings().set("color_scheme", source)
             styles = [s for s in self.provided_styles["graph"] if s.role in ("commit_dot", "path")]
-            rendered = theme_generator.render_scheme(panel, base, {"graph": styles})
+            rendered = theme_generator.render_scheme(panel, source, {"graph": styles})
             self.assertNotIn("scope(", rendered)
             with open(os.path.join(directory, base + theme_generator.OUTPUT_EXTENSION), "w", encoding="utf-8") as file:
                 file.write(rendered)
@@ -434,9 +434,7 @@ class TestThemeGenerator(DeferrableTestCase):
             with open(os.path.join(directory, base + ".tmTheme"), "wb") as file:
                 plistlib.dump({"settings": [
                     {"settings": {"background": "#002130", "foreground": "#abcdef"}},
-                    {"scope": "git_savvy.graph.dot", "settings": {"foreground": "#9911", "background": "#fff"}},
-                    {"scope": "git_savvy.graph.path_char",
-                     "settings": {"foreground": "#123456", "background": "#fff"}},
+                    {"scope": "git_savvy.graph.dot", "settings": {"background": "#fff"}},
                     {"scope": "git_savvy.graph.path_char.above", "settings": {"foreground": "#1199dd"}},
                     {"scope": "string.other.rebase-hint.git-savvy",
                      "settings": {"foreground": "#111", "background": "#ff08"}},
@@ -448,21 +446,41 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertEqual(expected["background"], "#ffffff")
             filename = base + theme_generator.OUTPUT_EXTENSION
             with open(os.path.join(directory, filename), "w", encoding="utf-8") as file:
-                file.write(theme_generator.render_scheme(panel, base, self.provided_styles))
+                file.write(theme_generator.render_scheme(panel, source, self.provided_styles))
             yield lambda: style("string.other.rebase-hint.git-savvy")["bold"]
-            self.assertEqual(style(log_graph_colorize.PATH_SCOPE)["background"], "#ffffff")
-            self.assertEqual(style(log_graph_colorize.PATH_SCOPE)["foreground"], "#123456")
+            self.assertEqual(style(log_graph_colorize.PATH_SCOPE)["background"], "#002131")
+            self.assertNotIn("background", style(log_graph_colorize.PATH_ABOVE_SCOPE))
             dot = style(log_graph_colorize.DOT_SCOPE)
             self.assertEqual(dot["background"], expected["background"])
             self.assertEqual(dot["foreground"], expected["foreground"])
             self.assertEqual(style(log_graph_colorize.PATH_ABOVE_SCOPE)["foreground"], "#1199dd")
             above = style(log_graph_colorize.DOT_ABOVE_SCOPE)
-            self.assertEqual(above["background"], "#002131")
-            self.assertEqual(above["foreground"], style("storage.type.time.git-savvy")["foreground"])
+            self.assertEqual(above["background"], expected["background"])
+            self.assertEqual(above["foreground"], expected["foreground"])
             self.assertNotIn("background", style("git_savvy.graph.unrelated"))
             hint = style("string.other.rebase-hint.git-savvy")
             self.assertEqual(hint["foreground"], "#111111")
             self.assertTrue(hint["bold"])
+
+    def test_user_scheme_extension_owns_regions_but_our_last_extension_does_not(self):
+        filename = "Example.sublime-color-scheme"
+        base = "Packages/Example/" + filename
+        user = "Packages/User/" + filename
+        generated = "Packages/User/GitSavvy/" + filename
+        when(sublime).find_resources(filename).thenReturn([base, user, generated])
+        when(sublime).load_resource(base).thenReturn("{}")
+        when(sublime).load_resource(user).thenReturn(
+            '{"rules": [{"scope": "other, git_savvy.flash", "foreground": "#f80"}]}'
+        )
+        when(app_settings).get("colors", {}).thenReturn({
+            "test": {"marker": {"background": "#123"}}
+        })
+        styles = {"test": [theme_generator.FLASH_STYLE, marker_style()]}
+
+        rendered = theme_generator.render_scheme(self.view, base, styles)
+        rule, = sublime.decode_value(rendered)["rules"]
+        self.assertEqual(rule["name"], "Marker")
+        self.assertEqual(rule["background"], "#123")
 
     def test_autosquash_styles_the_words_but_not_the_exclamation_marks(self):
         hint, = (s for s in self.provided_styles["graph"] if s.role == "autosquash_hint")
@@ -548,7 +566,7 @@ class TestThemeGenerator(DeferrableTestCase):
         panel = window.create_output_panel(panel_name, unlisted=True)
         self.addCleanup(window.destroy_output_panel, panel_name)
         panel.settings().set("color_scheme", source)
-        rendered = theme_generator.render_scheme(panel, "Mariana", self.provided_styles)
+        rendered = theme_generator.render_scheme(panel, source, self.provided_styles)
         scheme["rules"].extend(sublime.decode_value(rendered)["rules"])
 
         with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
