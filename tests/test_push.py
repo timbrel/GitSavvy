@@ -56,13 +56,15 @@ class TestPushStartsCiObservation(DeferrableTestCase):
 
         verify(push.ci_status).on_successful_push(cmd, "origin", PUSHED, branch, expected_sha)
 
-    def test_failed_push_starts_no_observation(self):
+    def test_failed_push_refreshes_without_reporting_success(self):
         cmd = self.command()
         when(cmd).push(...).thenRaise(GitSavvyError("rejected", show_panel=False))
 
         with self.assertRaises(GitSavvyError):
             cmd.do_push("origin", "feature", local_branch_sha=OID)
 
+        verify(push.interface_util).refresh_gitsavvy_interfaces(self.window)
+        verify(self.window, times=0).status_message(push.END_PUSH_MESSAGE)
         verify(push.ci_status, times=0).on_successful_push(...)
 
     def test_watcher_failure_does_not_fail_the_push(self):
