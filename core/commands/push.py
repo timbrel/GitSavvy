@@ -59,16 +59,20 @@ class PushMixin(GsWindowCommand):
                     return
 
         self.window.status_message("Pushing {} to {}...".format(branch, remote))
-        destinations = self.push(
-            remote,
-            branch,
-            remote_branch=remote_branch,
-            force=force,
-            force_with_lease=force_with_lease,
-            set_upstream=set_upstream
-        )
+        try:
+            destinations = self.push(
+                remote,
+                branch,
+                remote_branch=remote_branch,
+                force=force,
+                force_with_lease=force_with_lease,
+                set_upstream=set_upstream
+            )
+        finally:
+            # Git can update the branch even when it rejects a tag.
+            interface_util.refresh_gitsavvy_interfaces(self.window)
+
         self.window.status_message(END_PUSH_MESSAGE)
-        interface_util.refresh_gitsavvy_interfaces(self.window)
         with eat_but_log_errors():
             ci_status.on_successful_push(
                 self,
