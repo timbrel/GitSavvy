@@ -112,7 +112,7 @@ class TestThemeGenerator(DeferrableTestCase):
             # Increasing HSL saturation leaves the hue and lightness of the dot intact.
             self.assertEqual(panel.style_for_scope(log_graph_colorize.DOT_SCOPE)["background"], "#b94646")
 
-    def test_null_background_uses_a_neighbor_of_the_palette_background(self) -> None:
+    def test_default_region_background_uses_a_neighbor_of_the_palette_background(self) -> None:
         style = ScopedStyle("Marker", "git_savvy.marker", "log_graph", "selected_item")
         when(self.view).style_for_scope("constant.other.git.branch.special.git-savvy").thenReturn({
             "foreground": "#123"
@@ -125,6 +125,17 @@ class TestThemeGenerator(DeferrableTestCase):
             "name": "Marker", "scope": "git_savvy - (git_savvy - git_savvy.marker)",
             "foreground": "#123", "background": "#002131"
         }])
+
+    def test_explicit_null_omits_the_region_background(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({"log_graph": {
+            "selected_item": {"foreground": "#123", "background": None}
+        }})
+        style = ScopedStyle("Marker", "git_savvy.marker", "log_graph", "selected_item")
+
+        rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [style]})
+        rule, = sublime.decode_value(rendered)["rules"]
+        self.assertEqual(rule["foreground"], "#123")
+        self.assertNotIn("background", rule)
 
     def test_watchers_schedule_refresh_only_after_relevant_changes(self) -> None:
         preferences = WatchableSettings({
@@ -410,7 +421,9 @@ class TestThemeGenerator(DeferrableTestCase):
         self.assertEqual(files.keys(), schemes.keys())
 
     def test_tmtheme_beats_defaults_but_an_explicit_setting_overrides_one_property(self):
-        when(app_settings).get("colors", {}).thenReturn({"log_graph": {"path_background": None}})
+        when(app_settings).get("colors", {}).thenReturn({"log_graph": {
+            "path_background": "background()"
+        }})
         window = sublime.active_window()
         panel = window.create_output_panel("gs_dot_test", unlisted=True)
         self.addCleanup(window.destroy_output_panel, "gs_dot_test")

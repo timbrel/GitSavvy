@@ -33,7 +33,7 @@ DOCUMENTATION_HEADER = (
     "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v4"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v5"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
@@ -230,19 +230,13 @@ def style_rules(
         value, configured = color_setting(scheme_name, style.namespace, style.role, key)
         if configured:
             explicit.add(key)
-        properties[key] = (
-            value
-            if key == "font_style"
-            else resolve_style_value(value, view, background)
-        )
-
-    if (
-        not style.is_syntax
-        and properties["background"] is None
-        and properties["foreground"] is not None
-    ):
-        # add_regions paints the foreground as a fill without a distinct background.
-        properties["background"] = adjacent_background(background)
+        if key == "background" and not style.is_syntax and value == "background()":
+            # add_regions paints the foreground as a fill without a distinct background.
+            properties[key] = adjacent_background(background)
+        elif key == "font_style":
+            properties[key] = value
+        else:
+            properties[key] = resolve_style_value(value, view, background)
 
     rules = []
     for scope, rule_keys in ((fallback, properties.keys() - explicit), (style.scope, explicit)):
