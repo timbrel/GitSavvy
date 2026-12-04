@@ -4,6 +4,7 @@ import sublime
 
 from . import push, ref_undo
 from ..git_command import GitSavvyError
+from ..review_remotes import deleting_local_branches
 from ..ui_mixins.input_panel import show_single_line_input_panel
 from ..interfaces import util as interface_util
 from GitSavvy.core.base_commands import (
@@ -204,23 +205,21 @@ class gs_delete_branch(GsWindowCommand):
         undo_owner: sublime.ViewId,
         force: bool = False
     ) -> None:
-        if force:
-            rv = self.git("branch", "-D", branch)
-        else:
-            try:
-                rv = self.git_throwing_silently("branch", "-d", branch)
-            except GitSavvyError as e:
-                if NOT_MERGED_WARNING.search(e.stderr):
-                    self.offer_force_deletion(branch, undo_owner)
-                    return
-                if (
-                    CANT_DELETE_USED_BRANCH.search(e.stderr)
-                    and branch == self.get_current_branch_name()
-                ):
-                    self.offer_detaching_head(branch, undo_owner)
-                    return
-                e.show_error_panel()
-                raise
+        try:
+            with deleting_local_branches(self, [branch]):
+                rv = self.git_throwing_silently("branch", "-D" if force else "-d", branch)
+        except GitSavvyError as e:
+            if not force and NOT_MERGED_WARNING.search(e.stderr):
+                self.offer_force_deletion(branch, undo_owner)
+                return
+            if (
+                not force and CANT_DELETE_USED_BRANCH.search(e.stderr)
+                and branch == self.get_current_branch_name()
+            ):
+                self.offer_detaching_head(branch, undo_owner)
+                return
+            e.show_error_panel()
+            raise
 
         match = EXTRACT_COMMIT.search(rv.strip())
         if match:

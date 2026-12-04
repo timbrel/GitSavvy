@@ -12,6 +12,7 @@ import sublime
 from . import util as interface_util
 from . import dashboard_base as ui
 from ..commands import ref_undo
+from ..review_remotes import deleting_local_branches
 from ..commands.navigate import GsNavigateBase
 from ..git_mixins.worktrees import WorktreeTarget
 from ..commands.worktrees import remove_worktree
@@ -817,11 +818,8 @@ class gs_branches_delete(BranchInterfaceCommand):
     def delete_local_branches(self, branch_names: list[str], force: bool):
         self.window.status_message("Deleting local branches...")
         try:
-            stdout = self.git(
-                "branch",
-                "-D" if force else "-d",
-                *branch_names
-            )
+            with deleting_local_branches(self, branch_names):
+                stdout = self.git("branch", "-D" if force else "-d", *branch_names)
         except GitSavvyError as e:
             record_deleted_branch_undos(self, branch_names, e.stdout, self.view.id())
             raise

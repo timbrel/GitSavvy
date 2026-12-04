@@ -85,6 +85,26 @@ second branch from the same fork and a normal fetch will update both. Existing
 remotes you added yourself keep their fetch settings. Detached checkout does
 not create a remote.
 
+Deleting a local review branch in GitSavvy stops fetching its upstream once no
+other local branch tracks it. GitSavvy removes the contributor remote when no
+local branch refers to it and it isn't a configured push or integration target.
+This only changes local refs and config; nothing is deleted on GitHub.
+
+Only remotes marked `remote.<name>.gitsavvyreview = true` are managed this way.
+Older remotes are left alone. To keep a review remote permanently, unset its
+marker with `git config --unset remote.<name>.gitsavvyreview`.
+
+To opt an **existing review-only fork** into this behavior, list every head
+branch you still want to fetch, then mark the remote as disposable. For example:
+
+```sh
+git remote set-branches alice feature/one feature/two
+git config --local remote.alice.gitsavvyreview true
+```
+
+This replaces the wildcard fetch rule. It doesn't delete remote-tracking refs
+from earlier fetches; you can remove unwanted ones with `git branch -dr`.
+
 This command will display all open pull requests for the integrated GitHub remote.  Once you have made a selection, you can either checkout the pull request as a detached HEAD, checkout the pull request as a local branch, create a branch but not check it out, view the diff of the pull request, or open the pull request in the browser.
 
 ### Local branch names for PRs
