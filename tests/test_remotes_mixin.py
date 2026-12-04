@@ -254,7 +254,9 @@ class TestPush(DeferrableTestCase):
 
     def test_returns_the_parsed_porcelain_report(self) -> None:
         repo = GitCommand()
-        when(repo).git(...).thenReturn(PUSH_OUTPUT)
+        when(repo).current_state().thenReturn({})
+        when(repo).git("config", "--get", "remote.origin.tagOpt", throw_on_error=False).thenReturn("")
+        when(repo).git("push", ...).thenReturn(PUSH_OUTPUT)
 
         self.assertEqual(repo.push("origin", "main", remote_branch="main2"), [
             PushDestination("../r.git", [
@@ -265,9 +267,39 @@ class TestPush(DeferrableTestCase):
             ])
         ])
         verify(repo).git(
-            "push", "--porcelain", None, None, None, "origin", "main:main2",
+            "push", "--porcelain", None, None, None, None, "origin", "main:main2",
             stdout_formatter=PushPorcelainFormatter
         )
+
+    @p.expand([
+        ("contributor", "--no-follow-tags"),
+        ("upstream", None),
+    ])
+    def test_branch_push_respects_destination_tagopt(self, remote, expected_arg) -> None:
+        repo = GitCommand()
+        infos = repo._extract_remote_infos([
+            ConfigEntry("remote.contributor.url", "../fork"),
+            ConfigEntry("remote.contributor.tagopt", "--no-tags"),
+            ConfigEntry("remote.upstream.url", "../upstream"),
+        ])
+        when(repo).current_state().thenReturn({
+            "remote_info": RemoteInfoBlob(infos, None, None)
+        })
+        expect(repo).git(
+            "push", "--porcelain", expected_arg, None, None, None, remote, "review:topic",
+            stdout_formatter=PushPorcelainFormatter
+        ).thenReturn("")
+
+        repo.push(remote, "review", remote_branch="topic")
+
+    def test_no_tags_without_a_cached_remote(self) -> None:
+        repo = GitCommand()
+        when(repo).current_state().thenReturn({})
+        expect(repo).git(
+            "config", "--get", "remote.fork.tagOpt", throw_on_error=False
+        ).thenReturn("--no-tags\n")
+
+        self.assertEqual(repo.no_follow_tags_arg("fork"), "--no-follow-tags")
 
     def test_parses_one_entry_per_destination(self) -> None:
         output = (

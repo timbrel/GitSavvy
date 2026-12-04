@@ -803,6 +803,7 @@ class gs_branches_delete(BranchInterfaceCommand):
         self.git(
             "push",
             "--force" if force else None,
+            self.no_follow_tags_arg(remote),
             remote,
             "--delete",
             *branch_names
@@ -940,7 +941,7 @@ class gs_branches_push_all(BranchInterfaceCommand):
     @on_worker
     def on_remote_selection(self, remote):
         self.window.status_message("Pushing all branches to `{}`...".format(remote))
-        self.git("push", remote, "--all")
+        self.git("push", self.no_follow_tags_arg(remote), remote, "--all")
         self.window.status_message("Push successful.")
         interface_util.refresh_gitsavvy(self.view)
 
