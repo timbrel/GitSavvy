@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+import re
 
 from GitSavvy.core.exceptions import GitSavvyError
 from GitSavvy.core.git_command import GitCommand
@@ -68,7 +69,10 @@ def prune_unused_reviews(cmd: GitCommand, candidates: dict[str, set[str]]) -> No
                 spec = review_refspec(remote, branch)
                 fetch = f"remote.{remote}.fetch"
                 if spec in settings.get(fetch, []):
-                    cmd.git("config", "--fixed-value", "--unset-all", fetch, spec)
+                    if cmd.git_version >= (2, 30, 0):
+                        cmd.git("config", "--fixed-value", "--unset-all", fetch, spec)
+                    else:
+                        cmd.git("config", "--unset-all", fetch, f"^{re.escape(spec)}$")
                     cmd.git("update-ref", "--no-deref", "-d", f"refs/remotes/{remote}/{branch}")
 
 

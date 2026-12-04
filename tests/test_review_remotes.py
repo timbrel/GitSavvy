@@ -7,6 +7,7 @@ from GitSavvy.core import review_remotes
 from GitSavvy.core.git_command import GitCommand, GitSavvyError
 from GitSavvy.core.review_remotes import deleting_local_branches, prepare_review_remote
 from GitSavvy.tests.mockito import unstub, when
+from GitSavvy.tests.parameterized import parameterized as p
 
 
 class TestReviewRemotes(TestCase):
@@ -14,7 +15,7 @@ class TestReviewRemotes(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.addCleanup(unstub)
-        self.cmd = GitCommand()
+        self.cmd = ReviewCommand()
         when(self.cmd).get_repo_path().thenReturn(directory.name)
         self.git = self.cmd.git
         self.git("init", "--initial-branch=main")
@@ -68,6 +69,20 @@ class TestReviewRemotes(TestCase):
         self.assertEqual(self.git("remote"), "")
         self.assertEqual(self.fetched(), [])
 
+    @p.expand([("minimum_git", (2, 18, 0)), ("fixed_value", (2, 30, 0))])
+    def test_pruning_removes_only_the_literal_refspec(self, _, version) -> None:
+        self.cmd.git_version = version
+        for branch in ("pr-1.2", "pr-1x2"):
+            self.git("branch", branch)
+        self.review("pr-1.2", new_remote=True)
+        self.review("pr-1x2", new_remote=False)
+
+        self.delete("review/pr-1.2")
+
+        self.assertEqual(self.git("config", "--get-all", "remote.fork.fetch").splitlines(), [
+            "+refs/heads/pr-1x2:refs/remotes/fork/pr-1x2"
+        ])
+
     def test_partial_deletion_keeps_the_review_that_failed(self) -> None:
         self.review("feature/one", new_remote=True)
         self.review("two", new_remote=False)
@@ -102,3 +117,7 @@ class TestReviewRemotes(TestCase):
 
     def fetched(self) -> list[str]:
         return self.git("for-each-ref", "--format=%(refname:short)", "refs/remotes").splitlines()
+
+
+class ReviewCommand(GitCommand):
+    git_version = (2, 30, 0)
