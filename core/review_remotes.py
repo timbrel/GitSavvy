@@ -22,6 +22,8 @@ def prepare_review_remote(
         cmd.git("config", f"remote.{remote}.push", "+refs/heads/*:refs/heads/*")
         cmd.git("config", f"remote.{remote}.followRemoteHEAD", "never")
         cmd.git("config", f"remote.{remote}.{REVIEW_MARKER}", "true")
+        # Review PR looked up the remotes before adding this one.
+        cmd.get_remote_info()
     else:
         config = cmd.read_config_entries()
         if ConfigEntry(f"remote.{remote}.{REVIEW_MARKER}", "true") not in config:
@@ -32,6 +34,13 @@ def prepare_review_remote(
 
 @contextmanager
 def deleting_local_branches(cmd: GitCommand, branches: Sequence[str]) -> Iterator[None]:
+    remote_info = cmd.current_state().get("remote_info")
+    if remote_info is not None and not any(
+        ConfigEntry(REVIEW_MARKER, "true") in remote.config for remote in remote_info.remotes
+    ):
+        yield
+        return
+
     # `git branch -d` removes branch.<name>.remote and .merge with the branch.
     candidates = review_targets(read_review_settings(cmd), branches)
     try:

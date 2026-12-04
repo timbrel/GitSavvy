@@ -3,6 +3,7 @@ from __future__ import annotations
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from GitSavvy.core import review_remotes
 from GitSavvy.core.git_command import GitCommand, GitSavvyError
 from GitSavvy.core.review_remotes import deleting_local_branches, prepare_review_remote
 from GitSavvy.tests.mockito import unstub, when
@@ -42,7 +43,17 @@ class TestReviewRemotes(TestCase):
         prepare_review_remote(self.cmd, "fork", ".", "two", new_remote=False)
         self.assertEqual(self.git("config", "--local", "--list"), before)
 
+    def test_dashboard_delete_without_review_remotes_skips_the_config_read(self) -> None:
+        self.git("remote", "add", "origin", ".")
+        self.cmd.get_remotes()  # Branch dashboard refresh.
+        when(review_remotes).read_review_settings(...).thenRaise(
+            AssertionError("unexpected config read")
+        )
+        self.delete("two")
+        self.assertEqual(self.git("branch", "--list", "two"), "")
+
     def test_release_review_only_after_its_last_local_branch_is_deleted(self) -> None:
+        self.cmd.get_remotes()  # Before Review PR creates the contributor remote.
         self.review("feature/one", new_remote=True)
         self.review("two", new_remote=False)
         self.git("branch", "--track", "another", "fork/feature/one")
