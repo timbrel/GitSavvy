@@ -15,6 +15,12 @@ from GitSavvy.core.interfaces.log_graph_rebase_actions import (
 
 fixup_examples = [
     (
+        [Commit("3333333", "amend! Target")],
+        "1111111",
+        "pick 1111111 Target\npick 2222222 Unrelated\npick 3333333 amend! Target\n",
+        "pick 1111111 Target\nfixup -C 3333333 amend! Target\npick 2222222 Unrelated\n",
+    ),
+    (
         [Commit("6c8cb2e7", "fixup! Look upwards in the graph for potential fixup..")],
         "056c8f6d",
         dedent("""\

@@ -10,8 +10,7 @@ from ..fns import flatten, partition, take
 from ..runtime import HopperR, cooperative_thread_hopper
 from . import log_graph_walk as walk
 from .log_graph_helper import (
-    commit_message_from_point, find_fixups_upwards, find_matching_commit,
-    is_fixup_or_squash_message, strip_fixup_or_squash_prefix
+    autosquash_target, commit_message_from_point, find_fixups_upwards, find_matching_commit
 )
 
 
@@ -144,8 +143,7 @@ def __find_matching_dots(vid: sublime.ViewId, dot: walk.Char) -> list[walk.Char]
     if not commit_message:
         return []
 
-    if is_fixup_or_squash_message(commit_message):
-        original_message = strip_fixup_or_squash_prefix(commit_message)
-        return take(1, find_matching_commit(dot, original_message))
+    if target := autosquash_target(commit_message):
+        return take(1, find_matching_commit(dot, target))
     else:
         return list(dot for dot, _ in find_fixups_upwards(dot, commit_message))

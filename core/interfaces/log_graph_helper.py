@@ -33,6 +33,13 @@ class Commit(NamedTuple):
     commit_hash: str
     commit_message: str
 
+    def autosquash_action(self) -> str:
+        if self.commit_message.startswith("amend! "):
+            return "fixup -C"
+        if self.commit_message.startswith("fixup! "):
+            return "fixup"
+        return "squash"
+
 
 class LineInfo(TypedDict, total=False):
     commit: ShortHash
@@ -164,50 +171,29 @@ def commit_hash_from_dot(view: sublime.View, dot: Char) -> str:
     return extract_commit_hash(line.text)
 
 
-def find_base_commit_for_fixup(view: sublime.View, commit_line: TextRange, commit_message: str) -> str | None:
+def find_base_commit_for_fixup(
+    view: sublime.View, commit_line: TextRange, target_message: str
+) -> str | None:
     dot = dot_from_line(view, commit_line)
     if not dot:
         return None
 
-    original_message = strip_fixup_or_squash_prefix(commit_message)
-    target_dot = next(find_matching_commit(dot, original_message), None)
+    target_dot = next(find_matching_commit(dot, target_message), None)
     if not target_dot:
         return None
 
     return commit_hash_from_dot(view, target_dot)
 
 
-def is_fixup(commit: Commit) -> bool:
-    return commit.commit_message.startswith("fixup")
-
-
 def extract_message_regions(view: sublime.View) -> list[sublime.Region]:
     return find_by_selector(view, "meta.graph.message.git-savvy")
 
 
-def is_fixup_or_squash_message(commit_message: str) -> bool:
-    return (
-        commit_message.startswith("fixup! ")
-        or commit_message.startswith("squash! ")
-    )
-
-
-def strip_fixup_or_squash_prefix(commit_message: str) -> str:
-    # As long as we process "visually", we must deal with
-    # truncated messages which end with one or multiple dots
-    # we have to strip.
-    if commit_message.startswith('fixup! '):
-        return commit_message[7:].rstrip('.').strip()
-    if commit_message.startswith('squash! '):
-        return commit_message[8:].rstrip('.').strip()
-    return commit_message
-
-
-def add_fixup_or_squash_prefixes(commit_message: str) -> list[str]:
-    return [
-        "fixup! " + commit_message,
-        "squash! " + commit_message
-    ]
+def autosquash_target(commit_message: str) -> str | None:
+    if commit_message.startswith(("fixup! ", "squash! ", "amend! ")):
+        # Graph subjects can be truncated and end in one or more dots.
+        return commit_message.split("! ", 1)[1].rstrip(".").strip()
+    return None
 
 
 def commit_message_from_point(view: sublime.View, pt: int) -> str | None:
@@ -229,16 +215,13 @@ def find_matching_commit(dot: Char, message: str, forward: bool = True) -> Itera
 
 
 def find_fixups_upwards(dot: Char, message: str) -> Iterator[tuple[Char, str]]:
-    messages = add_fixup_or_squash_prefixes(message.rstrip(".").strip())
-
+    message = message.rstrip(".").strip()
     previous_dots = follow_dots(dot, forward=False)
     for dot, this_message in _with_message(take(50, previous_dots)):
-        this_message = this_message.rstrip(".").strip()
-        if is_fixup_or_squash_message(this_message):
-            for message in messages:
-                shorter, longer = sorted((message, this_message), key=len)
-                if longer.startswith(shorter):
-                    yield dot, this_message
+        if target := autosquash_target(this_message):
+            shorter, longer = sorted((message, target), key=len)
+            if longer.startswith(shorter):
+                yield dot, this_message
 
 
 def _with_message(dots: Iterable[Char]) -> Iterator[tuple[Char, str]]:

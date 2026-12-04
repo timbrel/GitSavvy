@@ -14,6 +14,7 @@ from GitSavvy.core.interfaces.log_graph import (
     navigate_to_symbol,
     GitCommand
 )
+from GitSavvy.core.interfaces.log_graph_colorize import colorize_fixups
 from GitSavvy.core.interfaces.log_graph_helper import extract_commit_hash
 from GitSavvy.core.interfaces.log_graph_walk import Char
 from GitSavvy.core.interfaces.log_graph_renderer import branch_from_decoration, gs_log_graph_refresh
@@ -40,6 +41,30 @@ THIS_DIRNAME = os.path.dirname(os.path.realpath(__file__))
 COMMIT_1 = 'This is commit fec0aca'
 COMMIT_2 = 'This is commit f461ea1'
 CLEAN_WORKING_DIR = WorkingDirState([], [], [], [])
+
+
+class TestGraphAutosquash(DeferrableTestCase):
+    def test_amend_and_target_highlight_each_other(self):
+        view = sublime.active_window().new_file()
+        view.set_scratch(True)
+        self.addCleanup(view.close)
+        view.assign_syntax("Packages/GitSavvy/syntax/graph.sublime-syntax")
+        view.run_command("append", {"characters": (
+            "\n  REPO: test\n\n"
+            "● 3333333 amend! Original sub..\n"
+            "● 2222222 Unrelated\n"
+            "● 1111111 Original subject\n"
+        )})
+
+        amend = view.text_point(3, 0)
+        target = view.text_point(5, 0)
+        for selected, matching in [(amend, target), (target, amend)]:
+            view.sel().clear()
+            view.sel().add(sublime.Region(selected))
+            colorize_fixups(view)
+            self.assertEqual(view.get_regions("gs_log_graph_follow_fixups"), [
+                sublime.Region(matching, matching + 1)
+            ])
 
 
 class TestGraphBranchHint(DeferrableTestCase):
