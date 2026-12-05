@@ -204,6 +204,7 @@ class RemotesMixin(mixin_base):
         output = self.git(
             "push",
             "--porcelain",
+            self.no_follow_tags_arg(remote) if remote and branch else None,
             "--force" if force else None,
             "--force-with-lease" if force_with_lease else None,
             "--set-upstream" if set_upstream else None,
@@ -212,6 +213,18 @@ class RemotesMixin(mixin_base):
             stdout_formatter=PushPorcelainFormatter
         )
         return parse_push_porcelain(output)
+
+    def no_follow_tags_arg(self, remote: str) -> str | None:
+        """Keep branch pushes to an ignore-tags remote branch-only."""
+        remote_info = self.current_state().get("remote_info")
+        if remote_info:
+            for info in remote_info.remotes:
+                if info.name == remote:
+                    tagopt = last(by_raw_key(info.config, "tagopt"), None)
+                    return "--no-follow-tags" if tagopt == "--no-tags" else None
+
+        tagopt = self.git("config", "--get", f"remote.{remote}.tagOpt", throw_on_error=False)
+        return "--no-follow-tags" if tagopt.strip() == "--no-tags" else None
 
     def guess_integration_remote(
         self,

@@ -6,6 +6,7 @@ import urllib
 from .. import github
 from .. import git_mixins
 from ...core.dates import fuzzy
+from ...core.review_remotes import prepare_review_remote
 from ...core.interfaces import util as interface_util
 from ...core.commands.push import gs_push_to_branch_name
 from ...core.fns import filter_
@@ -198,14 +199,8 @@ class gs_github_pull_request(GsWindowCommand, git_mixins.GithubRemotesMixin):
 
         self.window.status_message("Creating local branch for PR...")
         if set_upstream:
-            if owner not in self.remotes.keys():
-                self.git("remote", "add", owner, url)
-                self.git("config", f"remote.{owner}.push", "+refs/heads/*:refs/heads/*")
-                self.git("config", f"remote.{owner}.tagOpt", "--no-tags")
-                self.git("config", f"remote.{owner}.followRemoteHEAD", "never")
-                if default_branch := self.guess_default_branch(owner):
-                    if default_branch != ref:
-                        self.git("config", "--add", f"remote.{owner}.fetch", f"^refs/heads/{default_branch}")
+            if owner != self.base_remote_name:
+                prepare_review_remote(self, owner, url, ref, new_remote=owner not in self.remotes)
 
             self.git("fetch", owner, ref)
             self.update_store({"last_remote_used": owner})

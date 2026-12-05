@@ -45,6 +45,11 @@ Like `git: pull from branch`, but rebasing on the remote branch instead of mergi
 
 This command will push current branch to the tracking branch. If the tracking branch is not set, you will be prompted for a remote and a branch name.
 
+Branch pushes to a remote configured with `tagOpt = --no-tags` do not
+automatically include annotated tags, even if `push.followTags` is enabled.
+GitSavvy sets this option on contributor remotes it creates for PR review.
+You can still push a tag explicitly from the tags dashboard.
+
 ## `git: push to branch`
 
 When running this command, you will be prompted first for the remote you want to push to, and then the branch.
