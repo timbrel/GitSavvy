@@ -30,6 +30,15 @@
 #          ^^^^^^^^^^^^^^ - meta.graph.branch constant.other.git.branch
 #                                                 ^^^^^^^^^^^^ meta.git-savvy.grph.info
 
+* 63f2bbf (HEAD -> topic) amend! Recognize fixup! and squash! commits
+#                         ^^^^^ meta.graph.message string.other.rebase-hint
+#                              ^ punctuation.string.end
+#                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ meta.graph.message - string.other.rebase-hint - punctuation.string.end
+* 63f2bbf Recognize amend! commits in the graph
+#                   ^^^^^^ meta.graph.message - string.other.rebase-hint - punctuation.string.end
+* 63f2bbf fixup!not an autosquash prefix
+#         ^^^^^^ meta.graph.message - string.other.rebase-hint - punctuation.string.end
+
 * 6929182 update (HEAD) make_commit syntax format
 #         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ git-savvy.graph meta.graph.message.git-savvy
 * ede734e update diff syntax format
