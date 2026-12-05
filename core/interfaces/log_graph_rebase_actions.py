@@ -16,8 +16,8 @@ from .log_graph_walk import dot_from_line
 from GitSavvy.core.interfaces import log_graph
 from GitSavvy.core.interfaces.log_graph_renderer import resolve_commit_to_follow_after_rebase
 from GitSavvy.core.interfaces.log_graph_helper import (
-    Commit, LineInfo, commit_hash_from_dot, commit_message_from_line, find_base_commit_for_fixup,
-    find_fixups_upwards, is_fixup, is_fixup_or_squash_message,
+    Commit, LineInfo, autosquash_target, commit_hash_from_dot, commit_message_from_line,
+    find_base_commit_for_fixup, find_fixups_upwards,
     describe_graph_line,
     describe_head,
     format_revision_list,
@@ -277,14 +277,14 @@ class gs_rebase_action(GsWindowCommand):
             actions = []  # type: List[Tuple[str, Callable[[], None]]]
 
             if commit_message:
-                if is_fixup_or_squash_message(commit_message):
-                    base_commit = find_base_commit_for_fixup(view, line, commit_message)
+                if target := autosquash_target(commit_message):
+                    base_commit = find_base_commit_for_fixup(view, line, target)
                     if base_commit:
                         fixup_commit = Commit(commit_hash, commit_message)
                         actions += [
                             (
                                 "Apply fix to '{}'".format(base_commit)
-                                if is_fixup(fixup_commit)
+                                if fixup_commit.autosquash_action() != "squash"
                                 else "Squash with '{}'".format(base_commit),
                                 partial(self.apply_fixup, view, base_commit, [fixup_commit])
                             )
@@ -312,7 +312,7 @@ class gs_rebase_action(GsWindowCommand):
                                         formatted_commit_hashes,
                                         base_commit
                                     )
-                                    if any(is_fixup(fixup) for fixup in fixups)
+                                    if any(fix.autosquash_action() != "squash" for fix in fixups)
                                     else f"Squash with {formatted_commit_hashes}",
                                     partial(self.apply_fixup, view, base_commit, fixups)
                                 )
@@ -943,10 +943,8 @@ def change_first_action(new_action, base_commit, buffer_content):
     )
 
 
-def fixup_commits(fixup_commits, base_commit, buffer_content):
-    # type: (List[Commit], str, str) -> str
-    def inner():
-        # type: () -> Iterator[str]
+def fixup_commits(fixup_commits: list[Commit], base_commit: str, buffer_content: str) -> str:
+    def inner() -> Iterator[str]:
         # The algorithm assumes that all commit hashes provided
         # have the same length, short or long
         needle = "pick {} ".format(base_commit)
@@ -959,10 +957,7 @@ def fixup_commits(fixup_commits, base_commit, buffer_content):
             yield line
             if line.startswith(needle):
                 for commit in fixup_commits:
-                    yield "{} {} {}\n".format(
-                        "fixup" if is_fixup(commit) else "squash",
-                        *commit
-                    )
+                    yield "{} {} {}\n".format(commit.autosquash_action(), *commit)
     return "".join(inner())
 
 

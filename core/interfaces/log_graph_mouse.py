@@ -16,8 +16,8 @@ from ..text_helper import line_from_pt
 from . import log_graph_colorize as colorize
 from .log_graph_branch_drag import get_drag_state
 from .log_graph_helper import (
-    COMMIT_LINE, Commit, commit_message_from_line, describe_head, find_base_commit_for_fixup,
-    format_revision_list, is_fixup, is_fixup_or_squash_message
+    COMMIT_LINE, Commit, autosquash_target, commit_message_from_line, describe_head,
+    find_base_commit_for_fixup, format_revision_list
 )
 from .log_graph_prelude import PreludeControls
 from .multi_selector import GRAPH_MOUSE_TARGET_KEY, normalize_mouse_selection
@@ -417,15 +417,15 @@ class GraphMouse(GitCommand):
 
         line = line_from_pt(self.view, pt)
         message = commit_message_from_line(self.view, line)
-        if not message or not is_fixup_or_squash_message(message):
+        if not message or not (target := autosquash_target(message)):
             return []
-        base_commit = find_base_commit_for_fixup(self.view, line, message)
+        base_commit = find_base_commit_for_fixup(self.view, line, target)
         if base_commit is None:
             return []
 
         fix = Commit(commit_hash, message)
         return [(
-            "Apply fix to {}".format(base_commit) if is_fixup(fix) else
+            "Apply fix to {}".format(base_commit) if fix.autosquash_action() != "squash" else
             "Squash with {}".format(base_commit),
             partial(self.view.run_command, "gs_rebase_apply_fixup", {
                 "base_commit": base_commit,
