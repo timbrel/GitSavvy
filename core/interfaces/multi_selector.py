@@ -321,7 +321,7 @@ MULTISELECT_SCOPE = 'git_savvy.multiselect'
 MULTISELECT_SCOPES = {
     "commit": "git_savvy.commit.multiselect",
     "dashboard": "git_savvy.dashboard.multiselect",
-    "diff": "git_savvy.diff.multiselect",
+    "diff": "git_savvy.diff_view.multiselect",
     "graph": "git_savvy.graph.multiselect",
 }
 DEFAULT_STYLE = {"flags": "fill"}

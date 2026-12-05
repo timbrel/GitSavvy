@@ -32,6 +32,17 @@ class TestThemeGenerator(DeferrableTestCase):
         theme_generator._provided_styles.update(self.provided_styles)
         unstub()
 
+    def test_region_scopes_avoid_sublimes_inline_diff_atoms(self) -> None:
+        # Sublime stops matching such rules once a scheme has 253+ rules.
+        inline_diff_atoms = {"diff", "inserted", "deleted", "char"}
+        for syntax, styles in self.provided_styles.items():
+            for style in styles:
+                if style.is_syntax:
+                    continue
+                with self.subTest(syntax=syntax, scope=style.scope):
+                    atoms = set(style.scope.split(".")[1:])
+                    self.assertFalse(atoms & inline_diff_atoms)
+
     def test_graph_and_show_commit_share_one_flash_rule(self) -> None:
         when(app_settings).get("colors", {}).thenReturn({
             "Example": {"*": {"flash": {"foreground": "#fff", "background": "#369"}}}
