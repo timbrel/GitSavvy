@@ -35,7 +35,9 @@ DOCUMENTATION_HEADER = (
     "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
 GENERATED_SCHEME_PREFIX = "GitSavvy."
+# Bump for changes to how rules are rendered, not for changes to ScopedStyles.
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v7"
+STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
 WATCHER_KEY = "GitSavvy.theme_generator"
@@ -93,7 +95,7 @@ def provide(syntax_name: str, styles: Sequence[ScopedStyle]) -> None:
 
 
 def start_watchers() -> None:
-    """Sync once on install or format change, then watch for changes."""
+    """Sync if the renderer or its style declarations changed, then watch settings."""
     global _watchers_started
     if _watchers_started:
         return
@@ -103,7 +105,7 @@ def start_watchers() -> None:
     watch_settings("GitSavvy.sublime-settings", ("colors",))
     for syntax_name in _provided_styles:
         watch_syntax_settings(syntax_name)
-    if app_state.get(GENERATED_SCHEMES_KEY) is None:
+    if app_state.get(STYLE_FINGERPRINT_KEY) != style_fingerprint(_provided_styles):
         schedule_refresh()
 
 
@@ -152,8 +154,9 @@ def refresh() -> None:
     if not window:
         return
 
+    styles = _provided_styles.copy()
     sources: dict[str, str] = {}
-    for syntax_name in _provided_styles:
+    for syntax_name in styles:
         sources.update(effective_color_schemes(syntax_name))
 
     # style_for_scope belongs to a view. Never switch a user's view to
@@ -163,13 +166,18 @@ def refresh() -> None:
     try:
         for filename, source in sources.items():
             probe.settings().set("color_scheme", source)
-            contents[filename] = render_scheme(probe, source)
+            contents[filename] = render_scheme(probe, source, styles)
     finally:
         window.destroy_output_panel(SCHEME_PROBE_PANEL)
-    enqueue_scheme_task(synchronize_color_schemes, contents)
+    enqueue_scheme_task(synchronize_color_schemes, contents, style_fingerprint(styles))
 
 
-def synchronize_color_schemes(contents: Mapping[str, str]) -> None:
+def style_fingerprint(styles: dict[str, tuple[ScopedStyle, ...]]) -> str:
+    # Keep declaration order: it determines the order of the rendered rules.
+    return hashlib.sha256(json.dumps(styles).encode("utf-8")).hexdigest()
+
+
+def synchronize_color_schemes(contents: Mapping[str, str], fingerprint: str) -> None:
     output_dir = os.path.join(sublime.packages_path(), "User", "GitSavvy")
     existing = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
     previous = app_state.get(GENERATED_SCHEMES_KEY, {})
@@ -192,6 +200,8 @@ def synchronize_color_schemes(contents: Mapping[str, str]) -> None:
 
     if digests != previous:
         app_state.set(GENERATED_SCHEMES_KEY, digests)
+    if app_state.get(STYLE_FINGERPRINT_KEY) != fingerprint:
+        app_state.set(STYLE_FINGERPRINT_KEY, fingerprint)
 
 
 def render_scheme(
