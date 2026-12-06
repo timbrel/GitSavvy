@@ -163,9 +163,14 @@ def color_setting(
         for group in (layer.get(namespace), layer.get("*")):
             if not isinstance(group, dict):
                 continue
-            props = group.get(role)
-            if isinstance(props, dict) and prop in props:
-                return props[prop]
+            if role in group:
+                style = group[role]
+                if style is None:
+                    return None
+                if isinstance(style, str) and prop == "foreground":
+                    return style
+                if isinstance(style, dict) and prop in style:
+                    return style[prop]
             if configured and legacy_key in group:
                 return group[legacy_key]
     return default

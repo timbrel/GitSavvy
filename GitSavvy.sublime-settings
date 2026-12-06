@@ -260,7 +260,11 @@
     //   color(scope(string.other.issue.git-savvy) blend(background() 50%))
     // GitSavvy substitutes the sampled colors; Sublime resolves var(...) and
     // applies the color adjusters.
-    // Omit a property to inherit; null stops lookup without emitting a color.
+    // "selected_item": "#0af" is shorthand for "selected_item": {"foreground": "#0af"}.
+    // Omit a property to inherit; set it to null to leave that property to the scheme.
+    // Set the role itself to null to stop inheriting all its properties. For
+    // example, "autosquash_hint": null leaves fixup / squash words to the scheme.
+    // For regions this omits the generated style, not the region itself.
     // If no setting supplies a region's background, it defaults to background().
     // In that position, background() uses a near-identical editor background
     // so Sublime draws colored text rather than a fill.

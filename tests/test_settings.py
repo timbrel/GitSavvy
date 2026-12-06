@@ -145,6 +145,17 @@ class TestColorSetting(DeferrableTestCase):
             "#fff"
         )
 
+    def test_foreground_shorthand_over_a_null_or_inherited_role(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {"log_graph": {"commit_dot": None}},
+            "Example": {"log_graph": {"commit_dot": "#abc", "path": "#def"}},
+        })
+
+        self.assertEqual(color_setting("Example", "log_graph", "commit_dot", "foreground"), "#abc")
+        self.assertIsNone(color_setting("Example", "log_graph", "commit_dot", "background"))
+        self.assertEqual(color_setting("Example", "log_graph", "path", "foreground"), "#def")
+        self.assertEqual(color_setting("Example", "log_graph", "path", "background"), "#99991109")
+
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
             color_setting("Example", "log_graph", "commit_dot", "background"),

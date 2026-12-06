@@ -151,6 +151,20 @@ class TestThemeGenerator(DeferrableTestCase):
         self.assertEqual(rule["foreground"], "#123")
         self.assertNotIn("background", rule)
 
+    def test_null_role_omits_syntax_and_region_rules(self) -> None:
+        hint, = (s for s in self.provided_styles["graph"] if s.role == "autosquash_hint")
+        marker = marker_style()
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {"log_graph": {"autosquash_hint": {"font_style": "bold"}}},
+            "Example": {
+                "log_graph": {"autosquash_hint": None, "autosquash_hint_background": "#fff"},
+                "test": {"marker": None},
+            }
+        })
+
+        rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [hint, marker]})
+        self.assertEqual(sublime.decode_value(rendered)["rules"], [])
+
     def test_watchers_schedule_refresh_only_after_relevant_changes(self) -> None:
         preferences = WatchableSettings({
             "color_scheme": "Packages/Example/Example.sublime-color-scheme"

@@ -43,7 +43,7 @@ LEGACY_DOCUMENTATION_HEADER = (
 OWN_HEADERS = (DOCUMENTATION_HEADER.encode(), LEGACY_DOCUMENTATION_HEADER.encode())
 GENERATED_SCHEME_PREFIX = "GitSavvy."
 # Bump for changes to how rules are rendered, not for changes to ScopedStyles.
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v7"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v8"
 STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
