@@ -57,6 +57,7 @@ _provided_styles: dict[str, tuple[ScopedStyle, ...]] = {}
 _settings_watchers: dict[str, SettingsWatcher] = {}
 _watchers_started = False
 _used: dict[int, dict[str, str]] = {}  # Live view id -> sources seen this session
+_last_requested: dict[str, str] = {}  # One shared output per basename, even for different sources.
 _initialized = False
 _ready: dict[str, str | None] = {}  # Output filename -> last sampled input stamp
 _pending: dict[str, Future[None]] = {}  # A sampled output may still be queued for disk.
@@ -158,6 +159,7 @@ def stop_watchers() -> None:
                 view.settings().clear_on_change(WATCHER_KEY)
     _watchers_started = _initialized = False
     _used.clear()
+    _last_requested.clear()
     _ready.clear()
     _pending.clear()
     _settling.clear()
@@ -267,15 +269,21 @@ def refresh() -> None:
 
 def cached_sources() -> dict[str, str]:
     sources: dict[str, str] = {}
-    for syntax_name in _provided_styles:
-        sources.update(effective_color_schemes(syntax_name))
-    for history in _used.values():
-        sources.update(history)
+    held = [effective_color_schemes(syntax_name) for syntax_name in _provided_styles]
+    held.extend(_used.values())
+    for group in held:
+        for name, source in group.items():
+            # A sweep or delayed confirmation must not override the last view's
+            # choice just because another view was registered later.
+            if name not in sources or sources[name] != _last_requested.get(name):
+                sources[name] = source
     return sources
 
 
 def prune_unused(sources: Mapping[str, str]) -> None:
     keep = ensure_schemes(sources)
+    for name in _last_requested.keys() - sources.keys():
+        del _last_requested[name]
     for name in _ready.keys() - keep:
         del _ready[name]
         _pending.pop(name, None)
@@ -284,6 +292,7 @@ def prune_unused(sources: Mapping[str, str]) -> None:
 
 
 def ensure_schemes(sources: Mapping[str, str], *, settled: str | None = None) -> set[str]:
+    _last_requested.update(sources)
     keep = set()
     missing = {}
     stamps = {}

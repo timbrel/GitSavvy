@@ -405,6 +405,39 @@ class TestThemeGenerator(DeferrableTestCase):
             yield lambda: not (root / light).exists()
             self.assertEqual(list(root.iterdir()), [root / default])
 
+    def test_last_requested_same_name_palette_wins_while_held(self):
+        with tempfile.TemporaryDirectory(dir=Path(sublime.packages_path()) / "User") as sources, \
+                tempfile.TemporaryDirectory() as output:
+            root = Path(sources)
+            filename = root.name + ".sublime-color-scheme"
+            legacy = root.name + ".tmTheme"
+            for folder, color in (("first", "#aa4411"), ("last", "#1199aa")):
+                (root / folder).mkdir()
+                (root / folder / legacy).write_bytes(plistlib.dumps({"settings": [
+                    {"settings": {"foreground": color, "background": "#111111"}},
+                ]}))
+            yield lambda: len(sublime.find_resources(legacy)) == 2
+            first, last = sorted(sublime.find_resources(legacy))
+            theme_generator.provide("graph", [marker_style()])
+            when(app_settings).get("colors", {}).thenReturn({"test": {"marker": "scope(string)"}})
+            when(theme_generator).effective_color_schemes("graph").thenReturn({})
+            when(theme_generator).output_directory().thenReturn(Path(output))
+            when(theme_generator).enqueue_scheme_task(...).thenAnswer(lambda fn, *args: fn(*args))
+            theme_generator._used.update({1: {filename: first}, 2: {filename: last}})
+            theme_generator.start_watchers()
+            generated = Path(output) / filename
+
+            def color():
+                return sublime.decode_value(generated.read_text())["rules"][0]["foreground"]
+
+            yield lambda: generated.exists() and color() == "#1199aa"
+            theme_generator.ensure_schemes({filename: first})
+            theme_generator.refresh()  # A sweep must not cancel the activation.
+            yield lambda: color() == "#aa4411"
+            del theme_generator._used[1]
+            theme_generator.prune_unused(theme_generator.cached_sources())
+            yield lambda: color() == "#1199aa"
+
     def test_external_changes_resample_on_activation_and_after_restart(self):
         theme_generator.provide("graph", [marker_style()])
         when(theme_generator).effective_color_schemes("graph").thenReturn({})
