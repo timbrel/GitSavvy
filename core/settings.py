@@ -170,9 +170,13 @@ def color_setting(
                 if isinstance(style, str) and prop == "foreground":
                     return style
                 if isinstance(style, dict) and prop in style:
-                    return style[prop]
+                    value = style[prop]
+                    if value is None or isinstance(value, str):
+                        return value
             if configured and legacy_key in group:
-                return group[legacy_key]
+                value = group[legacy_key]
+                if value is None or isinstance(value, str):
+                    return value
     return default
 
 

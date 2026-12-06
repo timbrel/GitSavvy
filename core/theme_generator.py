@@ -46,7 +46,7 @@ LEGACY_SCHEME_NAME = re.compile(
     r"GitSavvy\.[^./]+\.(?:light_|dark_)?color_scheme\."
     r"(?:hidden-color-scheme|hidden-tmTheme|sublime-color-scheme|tmTheme)"
 )
-RENDERER_VERSION = 1  # Bump when rendering changes independently of its inputs.
+RENDERER_VERSION = 2  # Bump when rendering changes independently of its inputs.
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v9"
 STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
@@ -544,8 +544,8 @@ def read_scheme_inputs(source: str) -> tuple[bool, set[str]]:
 
 def style_properties(
     style: ScopedStyle, view: sublime.View, scheme_name: str, background: str
-) -> dict[str, object]:
-    properties: dict[str, object] = {}
+) -> dict[str, str]:
+    properties: dict[str, str] = {}
     keys = ["foreground", "background"]
     if style.is_syntax:
         keys.append("font_style")
@@ -683,10 +683,7 @@ def syntax_name_for_view(view: sublime.View) -> str:
 SCHEME_SAMPLE = re.compile(r"(?<![\w.-])(?:scope\(([^()]*)\)|background\(\))")
 
 
-def resolve_style_value(value: object, view: sublime.View, background: str) -> object:
-    if not isinstance(value, str):
-        return value
-
+def resolve_style_value(value: str, view: sublime.View, background: str) -> str:
     def sample(match: re.Match[str]) -> str:
         scope = match[1]
         return background if scope is None else view.style_for_scope(scope.strip())["foreground"]

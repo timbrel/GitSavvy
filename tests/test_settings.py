@@ -156,6 +156,18 @@ class TestColorSetting(DeferrableTestCase):
         self.assertEqual(color_setting("Example", "log_graph", "path", "foreground"), "#def")
         self.assertEqual(color_setting("Example", "log_graph", "path", "background"), "#99991109")
 
+    def test_malformed_style_values_fall_through_to_valid_properties(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "Example": {"log_graph": {
+                "path": {"foreground": ["#fff"], "background": False, "font_style": {}},
+                "path_foreground": 123,
+            }},
+            "*": {"log_graph": {"path": {"foreground": "#abc"}}},
+        })
+        self.assertEqual(color_setting("Example", "log_graph", "path", "foreground"), "#abc")
+        self.assertEqual(color_setting("Example", "log_graph", "path", "background"), "#99991109")
+        self.assertIsNone(color_setting("Example", "log_graph", "path", "font_style"))
+
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
             color_setting("Example", "log_graph", "commit_dot", "background"),
