@@ -46,7 +46,7 @@ LEGACY_SCHEME_NAME = re.compile(
     r"GitSavvy\.[^./]+\.(?:light_|dark_)?color_scheme\."
     r"(?:hidden-color-scheme|hidden-tmTheme|sublime-color-scheme|tmTheme)"
 )
-RENDERER_VERSION = 2  # Bump when rendering changes independently of its inputs.
+RENDERER_VERSION = 3  # Bump when rendering changes independently of its inputs.
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v9"
 STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
@@ -557,6 +557,7 @@ def style_properties(
         )
         if value is None:
             continue
+        value = value.strip()
         if region_background and value == "background()":
             # add_regions paints the foreground as a fill without a distinct background.
             properties[key] = adjacent_background(background)

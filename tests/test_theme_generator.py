@@ -140,6 +140,16 @@ class TestThemeGenerator(DeferrableTestCase):
             "foreground": "#123", "background": "#002131"
         }])
 
+    def test_padded_samples_use_the_same_region_ink_treatment(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({"test": {"marker": {
+            "foreground": "  scope(string) ", "background": " background() "
+        }}})
+        when(self.view).style_for_scope("string").thenReturn({"foreground": "#123456"})
+        rendered = theme_generator.render_scheme(self.view, "Example", {"graph": [marker_style()]})
+        rule, = sublime.decode_value(rendered)["rules"]
+        self.assertEqual(rule["foreground"], "#123456")
+        self.assertEqual(rule["background"], "#002131")
+
     def test_explicit_null_omits_the_region_background(self) -> None:
         when(app_settings).get("colors", {}).thenReturn({"log_graph": {
             "selected_item": {"foreground": "#123", "background": None}
