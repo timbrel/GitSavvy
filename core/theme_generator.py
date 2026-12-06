@@ -17,6 +17,7 @@ from sublime_plugin import ViewEventListener
 
 from . import app_state
 from .runtime import enqueue_on_ui
+from .scheme_inputs import scheme_input_stamp
 from .settings import ReadableSettings, app_settings, color_setting
 from .utils import FLASH_SCOPE
 
@@ -43,7 +44,7 @@ LEGACY_DOCUMENTATION_HEADER = (
 OWN_HEADERS = (DOCUMENTATION_HEADER.encode(), LEGACY_DOCUMENTATION_HEADER.encode())
 GENERATED_SCHEME_PREFIX = "GitSavvy."
 # Bump for changes to how rules are rendered, not for changes to ScopedStyles.
-GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v8"
+GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v9"
 STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
 OUTPUT_EXTENSION = ".sublime-color-scheme"
@@ -53,7 +54,10 @@ _provided_styles: dict[str, tuple[ScopedStyle, ...]] = {}
 _settings_watchers: dict[str, SettingsWatcher] = {}
 _watchers_started = False
 _used: dict[int, dict[str, str]] = {}  # Live view id -> sources seen this session
-_ready: set[str] = set()
+_initialized = False
+_ready: dict[str, str | None] = {}  # Output filename -> last sampled input stamp
+_pending: dict[str, Future[None]] = {}  # A sampled output may still be queued for disk.
+_settling: dict[str, tuple[str, str]] = {}  # Debounce external changes by output name.
 _scheme_executor = ThreadPoolExecutor(
     max_workers=1,
     thread_name_prefix="GitSavvyColorScheme"
@@ -64,9 +68,10 @@ def enqueue_scheme_task(
     fn: Callable[P, T],
     *args: P.args,
     **kwargs: P.kwargs
-) -> None:
+) -> Future[T]:
     future = _scheme_executor.submit(fn, *args, **kwargs)
     future.add_done_callback(report_scheme_task_error)
+    return future
 
 
 def report_scheme_task_error(future: Future[T]) -> None:
@@ -119,24 +124,28 @@ def start_watchers() -> None:
 
 
 def initialize_schemes() -> None:
+    global _initialized
     if not _watchers_started:
         return
     for window in sublime.windows():
         for view in window.views():
             if GsSchemeWatcher.is_applicable(view.settings()):
                 watch_view(view)
-                _used.setdefault(view.id(), {}).update(view_schemes(view.settings()))
 
-    sources = prune_unused()
+    sources = cached_sources()
     if app_state.get(STYLE_FINGERPRINT_KEY) == style_fingerprint(_provided_styles):
         previous = app_state.get(GENERATED_SCHEMES_KEY, {})
-        directory = output_directory()
-        _ready.update(name for name in sources if name in previous and (directory / name).is_file())
-    render_missing({name: source for name, source in sources.items() if name not in _ready})
+        for name in sources:
+            record = previous.get(name) if isinstance(previous, dict) else None
+            if isinstance(record, dict):
+                _ready[name] = record.get("inputs")
+
+    prune_unused(sources)
+    _initialized = True
 
 
 def stop_watchers() -> None:
-    global _watchers_started
+    global _watchers_started, _initialized
     for watcher in list(_settings_watchers.values()):
         watcher.stop()
     _settings_watchers.clear()
@@ -144,9 +153,11 @@ def stop_watchers() -> None:
         for view in window.views():
             if view.id() in _used:
                 view.settings().clear_on_change(WATCHER_KEY)
-    _watchers_started = False
+    _watchers_started = _initialized = False
     _used.clear()
     _ready.clear()
+    _pending.clear()
+    _settling.clear()
 
 
 def shutdown_executor() -> None:
@@ -186,7 +197,10 @@ class GsSchemeWatcher(ViewEventListener):
         super().__init__(view)
         if _watchers_started:
             watch_view(view)
-            view_settings_changed(view)
+
+    def on_activated(self) -> None:
+        if _initialized:
+            ensure_schemes(view_schemes(self.view.settings()))
 
     def on_close(self) -> None:
         forget_view(self.view)
@@ -194,26 +208,31 @@ class GsSchemeWatcher(ViewEventListener):
 
 def watch_view(view: sublime.View) -> None:
     settings = view.settings()
-    settings.clear_on_change(WATCHER_KEY)
-    settings.add_on_change(WATCHER_KEY, lambda: view_settings_changed(view))
-
-
-def view_settings_changed(view: sublime.View) -> None:
-    settings = view.settings()
-    if not GsSchemeWatcher.is_applicable(settings):
-        forget_view(view)
-        return
     sources = view_schemes(settings)
     history = _used.setdefault(view.id(), {})
-    if any(history.get(name) != source for name, source in sources.items()):
-        history.update(sources)
+    history.update(sources)
+
+    def changed() -> None:
+        nonlocal sources
+        if not GsSchemeWatcher.is_applicable(settings):
+            forget_view(view)
+        elif (current := view_schemes(settings)) != sources:
+            sources = current
+            history.update(current)
+            if _initialized:
+                ensure_schemes(current)
+
+    settings.clear_on_change(WATCHER_KEY)
+    settings.add_on_change(WATCHER_KEY, changed)
+    if _initialized:
+        # A newly created view may already be active when it acquires our syntax.
         ensure_schemes(sources)
 
 
 def forget_view(view: sublime.View) -> None:
     view.settings().clear_on_change(WATCHER_KEY)
-    if _used.pop(view.id(), None) is not None:
-        prune_unused()
+    if _used.pop(view.id(), None) is not None and _initialized:
+        prune_unused(cached_sources())
 
 
 def on_post_save_color_scheme(path: str) -> None:
@@ -223,8 +242,10 @@ def on_post_save_color_scheme(path: str) -> None:
     if name in cached_sources():
         def resample() -> None:
             if _watchers_started:
-                _ready.discard(name)
-                refresh()
+                _ready.pop(name, None)
+                sources = cached_sources()
+                if name in sources:
+                    ensure_schemes({name: sources[name]})
 
         sublime.set_timeout(resample, 300)
 
@@ -235,7 +256,7 @@ def invalidate_styles() -> None:
 
 
 def refresh() -> None:
-    if not _watchers_started:
+    if not _initialized:
         return
     ensure_schemes(cached_sources())
 
@@ -249,21 +270,88 @@ def cached_sources() -> dict[str, str]:
     return sources
 
 
-def prune_unused() -> dict[str, str]:
-    keep = {name: source for name, source in cached_sources().items() if has_base_scheme(name)}
-    _ready.intersection_update(keep)
-    enqueue_scheme_task(prune_outputs, set(keep))
+def prune_unused(sources: Mapping[str, str]) -> None:
+    keep = ensure_schemes(sources)
+    for name in _ready.keys() - keep:
+        del _ready[name]
+        _pending.pop(name, None)
+        _settling.pop(name, None)
+    enqueue_scheme_task(prune_outputs, keep)
+
+
+def ensure_schemes(sources: Mapping[str, str], *, settled: str | None = None) -> set[str]:
+    keep = set()
+    missing = {}
+    stamps = {}
+    directory = output_directory()
+    for name, source in sources.items():
+        stamp = scheme_input_stamp(source, "GitSavvy")
+        previous = _ready.get(name)
+        if stamp is not None:
+            if stamp == previous and output_is_current(directory, name, stamp):
+                _settling.pop(name, None)
+                keep.add(name)
+                continue
+            if _initialized and previous is not None and previous != stamp and stamp != settled:
+                recheck_after_reload(name, source, stamp)
+                keep.add(name)
+                continue
+        _settling.pop(name, None)
+        has_base, selectors = read_scheme_inputs(source)
+        if has_base:
+            keep.add(name)
+            missing[name] = (source, selectors)
+            stamps[name] = stamp
+        else:
+            _ready.pop(name, None)
+
+    render_missing(missing, stamps)
     return keep
 
 
-def ensure_schemes(sources: Mapping[str, str]) -> None:
-    render_missing({
-        name: source for name, source in sources.items()
-        if name not in _ready and has_base_scheme(name)
-    })
+def recheck_after_reload(name: str, source: str, stamp: str) -> None:
+    # The filesystem can already have new bytes while style_for_scope still
+    # sees the previous native palette. Don't certify that sample on this turn.
+    ticket = (source, stamp)
+    if _settling.get(name) == ticket:
+        return
+    _settling[name] = ticket
+
+    def recheck() -> None:
+        if _settling.get(name) is ticket:
+            del _settling[name]
+            if cached_sources().get(name) == source:
+                keep = ensure_schemes({name: source}, settled=stamp)
+                if name not in keep:
+                    enqueue_scheme_task(prune_outputs, keep, {name})
+
+    sublime.set_timeout(recheck, 300)
 
 
-def render_missing(missing: Mapping[str, str]) -> None:
+def output_is_current(directory: Path, name: str, stamp: str) -> bool:
+    pending = _pending.get(name)
+    if pending is not None and not pending.done():
+        return True
+    _pending.pop(name, None)
+    records = app_state.get(GENERATED_SCHEMES_KEY, {})
+    record = records.get(name) if isinstance(records, dict) else None
+    if not isinstance(record, dict) or record.get("inputs") != stamp:
+        return False
+    output = output_stamp(directory / name)
+    return output is not None and record.get("output") == output
+
+
+def output_stamp(path: Path) -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
+def render_missing(
+    missing: Mapping[str, tuple[str, set[str]]], stamps: Mapping[str, str | None]
+) -> None:
     if not missing:
         return
     window = sublime.active_window()
@@ -276,13 +364,14 @@ def render_missing(missing: Mapping[str, str]) -> None:
     contents = {}
     probe = window.create_output_panel(SCHEME_PROBE_PANEL, unlisted=True)
     try:
-        for filename, source in missing.items():
+        for filename, (source, selectors) in missing.items():
             probe.settings().set("color_scheme", source)
-            contents[filename] = render_scheme(probe, source, styles)
+            contents[filename] = render_scheme(probe, source, styles, selectors)
     finally:
         window.destroy_output_panel(SCHEME_PROBE_PANEL)
-    enqueue_scheme_task(synchronize_color_schemes, contents, style_fingerprint(styles))
-    _ready.update(contents)
+    job = enqueue_scheme_task(synchronize_color_schemes, contents, style_fingerprint(styles), stamps)
+    _pending.update(dict.fromkeys(stamps, job))
+    _ready.update(stamps)
 
 
 def style_fingerprint(styles: dict[str, tuple[ScopedStyle, ...]]) -> str:
@@ -291,47 +380,60 @@ def style_fingerprint(styles: dict[str, tuple[ScopedStyle, ...]]) -> str:
     return hashlib.sha256(json.dumps(inputs).encode("utf-8")).hexdigest()
 
 
-def synchronize_color_schemes(contents: Mapping[str, str], fingerprint: str) -> None:
+def synchronize_color_schemes(
+    contents: Mapping[str, str], fingerprint: str, stamps: Mapping[str, str | None]
+) -> None:
     directory = output_directory()
     directory.mkdir(parents=True, exist_ok=True)
     previous = app_state.get(GENERATED_SCHEMES_KEY, {})
-    digests = previous.copy() if app_state.get(STYLE_FINGERPRINT_KEY) == fingerprint else {}
+    records = (
+        previous.copy() if isinstance(previous, dict) and app_state.get(STYLE_FINGERPRINT_KEY) == fingerprint
+        else {}
+    )
     for filename, rendered in contents.items():
         path = directory / filename
         if filename.startswith(GENERATED_SCHEME_PREFIX):
             continue
         data = rendered.encode("utf-8")
-        digest = hashlib.sha256(data).hexdigest()
-        if digests.get(filename) == digest and path.is_file():
+        record = {"inputs": stamps[filename], "digest": hashlib.sha256(data).hexdigest()}
+        before = output_stamp(path)
+        if before is not None and records.get(filename) == dict(record, output=before):
             continue
         if path.exists():
             if not path.is_file():
                 continue
             existing = path.read_bytes()
             if not existing.startswith(OWN_HEADERS):
-                digests.pop(filename, None)
+                records.pop(filename, None)
                 continue
             if existing != data:
                 write_file(str(path), rendered)
         else:
             write_file(str(path), rendered)
-        digests[filename] = digest
+        records[filename] = dict(record, output=output_stamp(path))
 
-    if digests != previous:
-        app_state.set(GENERATED_SCHEMES_KEY, digests)
+    if records != previous:
+        app_state.set(GENERATED_SCHEMES_KEY, records)
     if app_state.get(STYLE_FINGERPRINT_KEY) != fingerprint:
         app_state.set(STYLE_FINGERPRINT_KEY, fingerprint)
 
 
-def prune_outputs(keep: set[str]) -> None:
+def prune_outputs(keep: set[str], candidates: set[str] | None = None) -> None:
     directory = output_directory()
     kept_paths = {directory / filename for filename in keep}
-    for path in directory.glob("*" + OUTPUT_EXTENSION):
+    paths = (
+        directory.glob("*" + OUTPUT_EXTENSION) if candidates is None
+        else (directory / name for name in candidates)
+    )
+    for path in paths:
         if path not in kept_paths and not path.name.startswith(GENERATED_SCHEME_PREFIX):
             if path.is_file() and path.read_bytes().startswith(OWN_HEADERS):
                 path.unlink()
     previous = app_state.get(GENERATED_SCHEMES_KEY, {})
-    retained = {name: digest for name, digest in previous.items() if name in keep}
+    retained = {
+        name: record for name, record in previous.items()
+        if name in keep or (candidates is not None and name not in candidates)
+    } if isinstance(previous, dict) else {}
     if retained != previous:
         app_state.set(GENERATED_SCHEMES_KEY, retained)
 
@@ -340,41 +442,11 @@ def output_directory() -> Path:
     return Path(sublime.packages_path()) / "User" / "GitSavvy"
 
 
-def has_base_scheme(filename: str) -> bool:
-    # Same-name rules-only extensions (ours or another package's) can
-    # survive uninstall. Look for actual global settings, not just a file.
-    stem = filename[:-len(OUTPUT_EXTENSION)]
-    own = "Packages/User/GitSavvy/" + filename
-    return any(
-        path != own and declares_global_settings(path)
-        for pattern in (filename, stem + ".tmTheme")
-        for path in sublime.find_resources(pattern)
-    )
-
-
-def declares_global_settings(resource: str) -> bool:
-    try:
-        if resource.lower().endswith(".tmtheme"):
-            scheme = plistlib.loads(sublime.load_binary_resource(resource))
-            return any(
-                isinstance(rule, dict) and not rule.get("scope")
-                and isinstance(rule.get("settings"), dict) and rule["settings"]
-                for rule in scheme.get("settings", [])
-            )
-        settings = sublime.decode_value(sublime.load_resource(resource)).get("globals")
-        return isinstance(settings, dict) and bool(settings)
-    except (
-        OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException,
-        ExpatError
-    ) as e:
-        print(f"GitSavvy: could not read color scheme {resource}: {e}")
-        return False
-
-
 def render_scheme(
     view: sublime.View,
     source: str,
-    provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None
+    provided_styles: Mapping[str, Sequence[ScopedStyle]] | None = None,
+    selectors: set[str] | None = None
 ) -> str:
     if provided_styles is None:
         provided_styles = _provided_styles.copy()
@@ -386,7 +458,8 @@ def render_scheme(
                 styles.append(style)
 
     scheme_name = os.path.splitext(os.path.basename(source))[0]
-    selectors = scheme_selectors(source, scheme_name)
+    if selectors is None:
+        _, selectors = read_scheme_inputs(source)
     background = view.style()["background"]
     scopes = {style.scope for style in styles}
     rules = []
@@ -408,37 +481,48 @@ def render_scheme(
     return DOCUMENTATION_HEADER + json.dumps(scheme, indent=4) + "\n"
 
 
-def scheme_selectors(source: str, scheme_name: str) -> set[str]:
-    """Read authored selectors without feeding our last extension back into the probe."""
-    filename = scheme_name + OUTPUT_EXTENSION
-    resources = [
-        path for path in sublime.find_resources(filename)
-        if path != "Packages/User/GitSavvy/" + filename
-    ]
-    if source.lower().endswith(".tmtheme"):
-        if source.startswith("Packages/"):
-            resources.append(source)
-        else:
-            resources.extend(sublime.find_resources(source))
+def read_scheme_inputs(source: str) -> tuple[bool, set[str]]:
+    """Check for a base and collect authored selectors in one pass."""
+    name = Path(source).stem
+    filename = name + OUTPUT_EXTENSION
+    own = "Packages/User/GitSavvy/" + filename
+    resources = [path for path in sublime.find_resources(filename) if path != own]
+    legacy = source.lower().endswith(".tmtheme")
+    resources.extend(sublime.find_resources(name + ".tmTheme"))
 
+    has_base = False
     selectors: set[str] = set()
     for path in resources:
         try:
             if path.lower().endswith(".tmtheme"):
+                # Other same-name tmThemes can establish base eligibility, but
+                # only the selected legacy source contributes authored selectors.
+                selected = legacy and (not source.startswith("Packages/") or path == source)
+                if has_base and not selected:
+                    continue
                 scheme = plistlib.loads(sublime.load_binary_resource(path))
                 rules = scheme.get("settings", [])
+                has_base |= any(
+                    isinstance(r, dict) and not r.get("scope")
+                    and isinstance(r.get("settings"), dict) and r["settings"]
+                    for r in rules
+                )
+                if not selected:
+                    continue
             else:
                 scheme = sublime.decode_value(sublime.load_resource(path))
+                settings = scheme.get("globals")
+                has_base |= isinstance(settings, dict) and bool(settings)
                 rules = scheme.get("rules", [])
             selectors.update(
-                r["scope"] for r in rules if isinstance(r.get("scope"), str)
+                r["scope"] for r in rules if isinstance(r, dict) and isinstance(r.get("scope"), str)
             )
         except (
             OSError, ValueError, AttributeError, TypeError, plistlib.InvalidFileException,
             ExpatError
         ) as e:
             print(f"GitSavvy: could not read color scheme {path}: {e}")
-    return selectors
+    return has_base, selectors
 
 
 def style_properties(
