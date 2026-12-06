@@ -741,12 +741,14 @@ class TestThemeGenerator(DeferrableTestCase):
             "test": {"marker": {"background": "scope(string.other)"}}
         })
         sampled = []
+        prunes = []
         with tempfile.TemporaryDirectory(dir=os.path.join(sublime.packages_path(), "User")) as directory:
             filename = "GraphRefreshTest.sublime-color-scheme"
             resource = f"Packages/User/{os.path.basename(directory)}/{filename}"
 
             def capture(fn, contents, *args):
                 if fn is theme_generator.prune_outputs:
+                    prunes.append((contents, args))
                     return
                 rule, = sublime.decode_value(contents[filename])["rules"]
                 sampled.append(rule["background"])
@@ -770,6 +772,10 @@ class TestThemeGenerator(DeferrableTestCase):
             }))
             view.run_command("save")
             yield lambda: "#abcdef" in sampled
+
+            replace_view_content(view, '{"rules":[]}')
+            view.run_command("save")
+            yield lambda: (set(), ({filename},)) in prunes
             theme_generator.stop_watchers()
 
     def test_generated_rules_leave_mariana_with_an_opaque_modified_line_color(self):

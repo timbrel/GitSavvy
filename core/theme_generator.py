@@ -249,7 +249,7 @@ def on_post_save_color_scheme(path: str) -> None:
                 _ready.pop(name, None)
                 sources = cached_sources()
                 if name in sources:
-                    ensure_schemes({name: sources[name]})
+                    confirm_scheme(name, sources[name])
 
         sublime.set_timeout(resample, 300)
 
@@ -325,11 +325,15 @@ def recheck_after_reload(name: str, source: str, stamp: str) -> None:
         if _settling.get(name) is ticket:
             del _settling[name]
             if cached_sources().get(name) == source:
-                keep = ensure_schemes({name: source}, settled=stamp)
-                if name not in keep:
-                    enqueue_scheme_task(prune_outputs, keep, {name})
+                confirm_scheme(name, source, settled=stamp)
 
     sublime.set_timeout(recheck, 300)
+
+
+def confirm_scheme(name: str, source: str, *, settled: str | None = None) -> None:
+    keep = ensure_schemes({name: source}, settled=settled)
+    if name not in keep:
+        enqueue_scheme_task(prune_outputs, keep, {name})
 
 
 def output_is_current(directory: Path, name: str, stamp: str) -> bool:
