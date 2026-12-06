@@ -552,7 +552,7 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertEqual(os.stat(generated).st_mtime_ns, initial_stat.st_mtime_ns)
             self.assertEqual(state[key][filename]["inputs"], stamps[filename])
 
-            second_filename = "One Dark.sublime-color-scheme"
+            second_filename = "GitSavvy.Personal.sublime-color-scheme"
             files[second_filename] = header + "other scheme"
             stamps[second_filename] = "other stamp"
             theme_generator.synchronize_color_schemes(files, "styles", stamps)
@@ -802,7 +802,7 @@ class TestThemeGenerator(DeferrableTestCase):
                 "Packages/User/GitSavvy/"
                 "GitSavvy.graph.color_scheme.hidden-color-scheme"
             ),
-            "dark_color_scheme": "GitSavvy.graph.dark_color_scheme.hidden-tmTheme",
+            "dark_color_scheme": "Packages/User/GitSavvy/GitSavvy.graph.dark_color_scheme.hidden-tmTheme",
             "light_color_scheme": "Packages/Example/Light.sublime-color-scheme",
         })
 
@@ -814,6 +814,15 @@ class TestThemeGenerator(DeferrableTestCase):
             view.settings()["light_color_scheme"],
             "Packages/Example/Light.sublime-color-scheme"
         )
+
+        for personal_scheme in (
+            "Packages/User/GitSavvy/GitSavvy.Personal.sublime-color-scheme",
+            "Packages/Example/GitSavvy.graph.color_scheme.hidden-color-scheme",
+            "Packages/User/GitSavvy/subdir/GitSavvy.graph.color_scheme.hidden-color-scheme",
+        ):
+            view.settings()["color_scheme"] = personal_scheme
+            theme_generator.migrate_color_scheme(view)
+            self.assertEqual(view.settings()["color_scheme"], personal_scheme)
 
         ordinary_view = FakeView({
             "syntax": "Packages/Python/Python.sublime-syntax",

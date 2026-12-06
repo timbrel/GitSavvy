@@ -42,7 +42,10 @@ LEGACY_DOCUMENTATION_HEADER = (
     "// Change the `colors` setting in GitSavvy.sublime-settings instead.\n"
 )
 OWN_HEADERS = (DOCUMENTATION_HEADER.encode(), LEGACY_DOCUMENTATION_HEADER.encode())
-GENERATED_SCHEME_PREFIX = "GitSavvy."
+LEGACY_SCHEME_NAME = re.compile(
+    r"GitSavvy\.[^./]+\.(?:light_|dark_)?color_scheme\."
+    r"(?:hidden-color-scheme|hidden-tmTheme|sublime-color-scheme|tmTheme)"
+)
 # Bump for changes to how rules are rendered, not for changes to ScopedStyles.
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v9"
 STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
@@ -175,7 +178,8 @@ def migrate_color_scheme(view: sublime.View) -> None:
         scheme = settings.get(setting_name)
         if (
             isinstance(scheme, str)
-            and scheme.rsplit("/", 1)[-1].startswith(GENERATED_SCHEME_PREFIX)
+            and scheme.startswith("Packages/User/GitSavvy/")
+            and LEGACY_SCHEME_NAME.fullmatch(scheme[len("Packages/User/GitSavvy/"):])
         ):
             settings.erase(setting_name)
 
@@ -392,7 +396,7 @@ def synchronize_color_schemes(
     )
     for filename, rendered in contents.items():
         path = directory / filename
-        if filename.startswith(GENERATED_SCHEME_PREFIX):
+        if LEGACY_SCHEME_NAME.fullmatch(filename):
             continue
         data = rendered.encode("utf-8")
         record = {"inputs": stamps[filename], "digest": hashlib.sha256(data).hexdigest()}
@@ -426,7 +430,7 @@ def prune_outputs(keep: set[str], candidates: set[str] | None = None) -> None:
         else (directory / name for name in candidates)
     )
     for path in paths:
-        if path not in kept_paths and not path.name.startswith(GENERATED_SCHEME_PREFIX):
+        if path not in kept_paths and not LEGACY_SCHEME_NAME.fullmatch(path.name):
             if path.is_file() and path.read_bytes().startswith(OWN_HEADERS):
                 path.unlink()
     previous = app_state.get(GENERATED_SCHEMES_KEY, {})
