@@ -154,7 +154,7 @@ def color_setting(
     colors = app_settings.get("colors", {})
     if not isinstance(colors, dict):
         colors = {}
-    defaults = read_default_settings()["default_colors"]
+    defaults = default_colors()
     legacy_key = legacy_color_key(role, prop)
     for layer in (colors.get(scheme_name), colors.get("*"), colors, defaults):
         if not isinstance(layer, dict):
@@ -181,6 +181,10 @@ def legacy_color_key(role: str, prop: str) -> str:
     if role == "multiselect":
         prop = {"foreground": "background", "background": "foreground"}.get(prop, prop)
     return role + "_" + prop
+
+
+def default_colors() -> dict[str, Any]:
+    return read_default_settings()["default_colors"]
 
 
 @lru_cache(maxsize=1)

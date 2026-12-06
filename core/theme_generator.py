@@ -18,7 +18,7 @@ from sublime_plugin import ViewEventListener
 from . import app_state
 from .runtime import enqueue_on_ui
 from .scheme_inputs import scheme_input_stamp
-from .settings import ReadableSettings, app_settings, color_setting
+from .settings import ReadableSettings, app_settings, color_setting, default_colors
 from .utils import FLASH_SCOPE
 
 from typing import Callable, Mapping, NamedTuple, Sequence, TypeVar
@@ -46,7 +46,7 @@ LEGACY_SCHEME_NAME = re.compile(
     r"GitSavvy\.[^./]+\.(?:light_|dark_)?color_scheme\."
     r"(?:hidden-color-scheme|hidden-tmTheme|sublime-color-scheme|tmTheme)"
 )
-# Bump for changes to how rules are rendered, not for changes to ScopedStyles.
+RENDERER_VERSION = 1  # Bump when rendering changes independently of its inputs.
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v9"
 STYLE_FINGERPRINT_KEY = GENERATED_SCHEMES_KEY + ".styles"
 SCHEME_PROBE_PANEL = "git_savvy_scheme_probe"
@@ -393,7 +393,7 @@ def render_missing(
 
 def style_fingerprint(styles: dict[str, tuple[ScopedStyle, ...]]) -> str:
     # Keep declaration order: it determines the order of the rendered rules.
-    inputs = (styles, app_settings.get("colors", {}))
+    inputs = (RENDERER_VERSION, sublime.version(), styles, app_settings.get("colors", {}), default_colors())
     return hashlib.sha256(json.dumps(inputs).encode("utf-8")).hexdigest()
 
 

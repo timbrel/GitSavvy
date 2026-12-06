@@ -254,6 +254,19 @@ class TestThemeGenerator(DeferrableTestCase):
                     theme_generator.stop_watchers()
                     theme_generator._provided_styles.clear()
 
+    def test_style_fingerprint_includes_sublime_build_and_shipped_defaults(self) -> None:
+        styles = {"graph": (marker_style(),)}
+        defaults = {"test": {"marker": "#123"}}
+        when(theme_generator).default_colors().thenReturn(defaults)
+        when(sublime).version().thenReturn("4215")
+        before = theme_generator.style_fingerprint(styles)
+
+        when(sublime).version().thenReturn("4216")
+        self.assertNotEqual(theme_generator.style_fingerprint(styles), before)
+        when(sublime).version().thenReturn("4215")
+        defaults["test"]["marker"] = "#456"
+        self.assertNotEqual(theme_generator.style_fingerprint(styles), before)
+
     def test_provide_replaces_styles_and_schedules_refresh_after_start(self) -> None:
         settings = WatchableSettings({})
         when(theme_generator.sublime).load_settings(...).thenReturn(settings)
