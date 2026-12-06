@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import plistlib
 import tempfile
 
@@ -170,9 +171,9 @@ class TestThemeGenerator(DeferrableTestCase):
         )
         theme_generator.provide("graph", [marker_style()])
 
-        self.mark_styles_as_synchronized()
         theme_generator.start_watchers()
 
+        self.assertEqual(queued.pop(), (theme_generator.initialize_schemes, ()))
         self.assertEqual(len(theme_generator._settings_watchers), 3)
         self.assertEqual(queued, [])
 
@@ -182,22 +183,10 @@ class TestThemeGenerator(DeferrableTestCase):
         preferences.set("font_size", 14)
         self.assertEqual(queued, [])
 
-        notify = preferences.callbacks[theme_generator.WATCHER_KEY]
-        theme_generator.on_pre_save_color_scheme("Other.sublime-color-scheme")
-        theme_generator.on_pre_save_color_scheme("Example.txt")
-        notify()
-        self.assertEqual(queued, [])
-
-        theme_generator.on_pre_save_color_scheme("Packages/User/Example.sublime-color-scheme")
-        self.assertEqual(queued, [])
-        notify()
-        notify()
-        self.assertEqual(queued, [(theme_generator.refresh, ())])
-        queued.clear()
         preferences.set("color_scheme", "Packages/Example/Other.sublime-color-scheme")
         self.assertEqual(queued, [(theme_generator.refresh, ())])
 
-    def test_upgrading_old_generated_rules_schedules_an_initial_refresh(self) -> None:
+    def test_startup_schedules_one_initial_sweep(self) -> None:
         # Upgrading from a version that only recorded file digests.
         self.state[theme_generator.GENERATED_SCHEMES_KEY] = {}
         when(theme_generator.sublime).load_settings(...).thenReturn(WatchableSettings({}))
@@ -207,10 +196,15 @@ class TestThemeGenerator(DeferrableTestCase):
         theme_generator.start_watchers()
         theme_generator.start_watchers()
 
-        self.assertEqual(scheduled, [theme_generator.refresh])
+        self.assertEqual(scheduled, [theme_generator.initialize_schemes])
 
     def test_startup_refreshes_only_when_style_declarations_change(self) -> None:
-        when(sublime).load_settings(...).thenReturn(WatchableSettings({}))
+        filename = "Mariana.sublime-color-scheme"
+        when(sublime).load_settings(...).thenReturn(WatchableSettings({"color_scheme": filename}))
+        rendered = []
+        when(theme_generator).render_scheme(...).thenAnswer(
+            lambda *args: rendered.append(args[1]) or theme_generator.DOCUMENTATION_HEADER + "{}"
+        )
         scheduled = []
         when(theme_generator).enqueue_on_ui(...).thenAnswer(scheduled.append)
         when(theme_generator).enqueue_scheme_task(...).thenAnswer(
@@ -230,11 +224,9 @@ class TestThemeGenerator(DeferrableTestCase):
                 with self.subTest(styles=styles, expect_refresh=expect_refresh):
                     theme_generator.provide("graph", styles)
                     theme_generator.start_watchers()
-                    self.assertEqual(
-                        scheduled, [theme_generator.refresh] if expect_refresh else []
-                    )
-                    if scheduled:
-                        scheduled.pop()()
+                    scheduled.pop()()
+                    self.assertEqual(rendered, [filename] if expect_refresh else [])
+                    rendered.clear()
                     theme_generator.stop_watchers()
                     theme_generator._provided_styles.clear()
 
@@ -245,8 +237,8 @@ class TestThemeGenerator(DeferrableTestCase):
         when(theme_generator).enqueue_on_ui(...).thenAnswer(
             lambda callback, *args: queued.append((callback, args))
         )
-        self.mark_styles_as_synchronized()
         theme_generator.start_watchers()
+        queued.clear()
 
         style = marker_style()
         theme_generator.provide("graph", [style])
@@ -350,9 +342,72 @@ class TestThemeGenerator(DeferrableTestCase):
             },
         ])
 
-    def test_synchronizes_the_active_filename_set(self) -> None:
-        contents = "first contents\n"
-        updated_contents = "updated contents\n"
+    def test_previews_accumulate_per_view_and_prune_on_close(self):
+        default = "Mariana.sublime-color-scheme"
+        light = "Celeste.sublime-color-scheme"
+        dark = "Breakers.sublime-color-scheme"
+        theme_generator.provide("graph", [marker_style()])
+        when(theme_generator).effective_color_schemes("graph").thenReturn({default: default})
+        renders = []
+        when(theme_generator).render_scheme(...).thenAnswer(
+            lambda probe, source, styles: renders.append(source) or theme_generator.DOCUMENTATION_HEADER + "{}"
+        )
+        when(theme_generator).enqueue_scheme_task(...).thenAnswer(lambda fn, *args: fn(*args))
+        views = [sublime.active_window().new_file() for _ in range(2)]
+        for view in views:
+            self.addCleanup(lambda v=view: v.close() if v.is_valid() else None)
+            view.settings().set("color_scheme", default)
+            view.assign_syntax("Packages/GitSavvy/syntax/graph.sublime-syntax")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            when(theme_generator).output_directory().thenReturn(root)
+            theme_generator.start_watchers()
+            yield lambda: (root / default).exists() and len(theme_generator._used) == 2
+
+            for view in views:
+                view.settings().set("light_color_scheme", light)
+                view.settings().set("dark_color_scheme", dark)
+                view.settings().set("color_scheme", "auto")
+            yield lambda: all(light in theme_generator._used[v.id()] for v in views)
+            for view in views:
+                view.settings().set("color_scheme", default)
+            self.assertCountEqual(renders, [default, light, dark])
+            views[0].close()
+            self.assertEqual({p.name for p in root.iterdir()}, {default, light, dark})
+            views[1].close()
+            yield lambda: not (root / light).exists()
+            self.assertEqual(list(root.iterdir()), [root / default])
+
+    def test_rules_only_extension_cannot_keep_a_removed_base_alive(self):
+        with tempfile.TemporaryDirectory(dir=Path(sublime.packages_path()) / "User") as sources, \
+                tempfile.TemporaryDirectory() as output:
+            name = Path(sources).name
+            filename = name + ".sublime-color-scheme"
+            base = Path(sources) / (name + ".tmTheme")
+            base.write_bytes(plistlib.dumps({"settings": [{"settings": {"foreground": "#fff"}}]}))
+            override = Path(sources) / filename
+            override.write_text('{"globals": {}, "variables": {"x": "#fff"}, "rules": []}')
+            root = Path(output)
+            when(theme_generator).output_directory().thenReturn(root)
+            when(theme_generator).enqueue_scheme_task(...).thenAnswer(lambda fn, *args: fn(*args))
+            cache = {filename: filename}
+            yield lambda: bool(sublime.find_resources(base.name) and sublime.find_resources(filename))
+            theme_generator.ensure_schemes(cache)
+            self.assertTrue((root / filename).exists())
+
+            base.unlink()
+            yield lambda: not sublime.find_resources(base.name)
+            when(theme_generator).cached_sources().thenReturn(cache)
+            theme_generator.prune_unused()
+            theme_generator.ensure_schemes(cache)
+            self.assertFalse((root / filename).exists())
+            self.assertTrue(override.exists())
+
+    def test_sync_writes_changed_files_and_only_prune_removes_owned_files(self) -> None:
+        header = theme_generator.DOCUMENTATION_HEADER
+        contents = header + "first contents\n"
+        updated_contents = header + "updated contents\n"
         key = theme_generator.GENERATED_SCHEMES_KEY
         state = self.state
         state[key] = {"version": "old shared digest", "filenames": []}
@@ -367,8 +422,9 @@ class TestThemeGenerator(DeferrableTestCase):
             )
             unrelated = os.path.join(output_dir, "notes.txt")
             for path in (stale, legacy, unrelated):
-                with open(path, "w", encoding="utf-8") as file:
-                    file.write("keep?")
+                Path(path).write_bytes(contents.encode())
+            custom = Path(output_dir) / "Custom.sublime-color-scheme"
+            custom.write_text("handwritten")
 
             filename = "Selenized (black).sublime-color-scheme"
             files = {filename: contents}
@@ -376,6 +432,10 @@ class TestThemeGenerator(DeferrableTestCase):
             generated = os.path.join(output_dir, filename)
             initial_stat = os.stat(generated)
 
+            self.assertTrue(os.path.exists(stale))
+            theme_generator.synchronize_color_schemes({custom.name: contents}, "styles")
+            theme_generator.prune_outputs({filename})
+            self.assertEqual(custom.read_text(), "handwritten")
             self.assertFalse(os.path.exists(stale))
             self.assertTrue(os.path.exists(legacy))
             self.assertTrue(os.path.exists(unrelated))
@@ -386,11 +446,11 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertEqual(os.stat(generated).st_mtime_ns, initial_stat.st_mtime_ns)
 
             second_filename = "One Dark.sublime-color-scheme"
-            files[second_filename] = "other scheme"
+            files[second_filename] = header + "other scheme"
             theme_generator.synchronize_color_schemes(files, "styles")
             self.assertEqual(os.stat(generated).st_mtime_ns, initial_stat.st_mtime_ns)
             with open(os.path.join(output_dir, second_filename), encoding="utf-8") as file:
-                self.assertEqual(file.read(), "other scheme")
+                self.assertEqual(file.read(), files[second_filename])
 
             previous = state[key].copy()
             self.assertEqual(previous.keys(), files.keys())
@@ -584,23 +644,29 @@ class TestThemeGenerator(DeferrableTestCase):
             filename = "GraphRefreshTest.sublime-color-scheme"
             resource = f"Packages/User/{os.path.basename(directory)}/{filename}"
 
-            def capture(fn, contents, fingerprint):
+            def capture(fn, contents, fingerprint=None):
+                if fn is theme_generator.prune_outputs:
+                    return
                 rule, = sublime.decode_value(contents[filename])["rules"]
                 sampled.append(rule["background"])
 
             path = os.path.join(directory, filename)
             with open(path, "w", encoding="utf-8") as file:
-                json.dump({"rules": [{"scope": "string", "foreground": "#123456"}]}, file)
+                json.dump({"globals": {"background": "#111"},
+                           "rules": [{"scope": "string", "foreground": "#123456"}]}, file)
             yield lambda: resource in sublime.find_resources(filename)
             when(theme_generator).effective_color_schemes("graph").thenReturn({filename: resource})
             when(theme_generator).enqueue_scheme_task(...).thenAnswer(capture)
-            self.mark_styles_as_synchronized()
             theme_generator.start_watchers()
+            yield lambda: "#123456" in sampled
 
             view = sublime.active_window().open_file(path)
             self.addCleanup(view.close)
             yield lambda: not view.is_loading()
-            replace_view_content(view, '{"rules": [{"scope": "string", "foreground": "#abcdef"}]}')
+            replace_view_content(view, json.dumps({
+                "globals": {"background": "#111"},
+                "rules": [{"scope": "string", "foreground": "#abcdef"}]
+            }))
             view.run_command("save")
             yield lambda: "#abcdef" in sampled
             theme_generator.stop_watchers()
@@ -654,11 +720,6 @@ class TestThemeGenerator(DeferrableTestCase):
         })
         theme_generator.migrate_color_scheme(ordinary_view)
         self.assertIn("color_scheme", ordinary_view.settings())
-
-    def mark_styles_as_synchronized(self) -> None:
-        self.state[theme_generator.STYLE_FINGERPRINT_KEY] = (
-            theme_generator.style_fingerprint(theme_generator._provided_styles)
-        )
 
 
 class FakeView:

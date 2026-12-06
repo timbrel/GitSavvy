@@ -4,7 +4,7 @@ import sublime
 from sublime_plugin import EventListener, WindowCommand
 
 from .interfaces import util as interface_util
-from .theme_generator import migrate_color_scheme, on_pre_save_color_scheme
+from .theme_generator import GsSchemeWatcher, migrate_color_scheme, on_post_save_color_scheme
 from . import app_state
 from .history_navigation import close_navigation
 from .settings import SettingsMixin
@@ -15,6 +15,7 @@ __all__ = (
     "GsAppStateSaver",
     "GsColorSchemeSaveListener",
     "GsInterfaceFocusEventListener",
+    "GsSchemeWatcher",
     "GitCommandFromTerminal",
     "KeyboardSettingsListener",
     "gs_edit_settings",
@@ -32,10 +33,10 @@ class GsAppStateSaver(EventListener):
 
 
 class GsColorSchemeSaveListener(EventListener):
-    def on_pre_save(self, view: sublime.View) -> None:
+    def on_post_save(self, view: sublime.View) -> None:
         path = view.file_name()
         if path and path.lower().endswith((".sublime-color-scheme", ".tmtheme")):
-            on_pre_save_color_scheme(path)
+            on_post_save_color_scheme(path)
 
 
 class GsInterfaceFocusEventListener(EventListener):

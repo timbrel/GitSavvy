@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
+from pathlib import Path
 import plistlib
 import re
 import tempfile
@@ -12,10 +13,11 @@ import traceback
 from xml.parsers.expat import ExpatError
 
 import sublime
+from sublime_plugin import ViewEventListener
 
 from . import app_state
 from .runtime import enqueue_on_ui
-from .settings import color_setting
+from .settings import ReadableSettings, app_settings, color_setting
 from .utils import FLASH_SCOPE
 
 from typing import Callable, Mapping, NamedTuple, Sequence, TypeVar
@@ -34,6 +36,11 @@ DOCUMENTATION_HEADER = (
     "// Auto-generated; do not edit manually.\n"
     "// Customize your color scheme or `colors` in GitSavvy.sublime-settings instead.\n"
 )
+LEGACY_DOCUMENTATION_HEADER = (
+    "// Auto-generated; do not edit manually.\n"
+    "// Change the `colors` setting in GitSavvy.sublime-settings instead.\n"
+)
+OWN_HEADERS = (DOCUMENTATION_HEADER.encode(), LEGACY_DOCUMENTATION_HEADER.encode())
 GENERATED_SCHEME_PREFIX = "GitSavvy."
 # Bump for changes to how rules are rendered, not for changes to ScopedStyles.
 GENERATED_SCHEMES_KEY = "generated_color_scheme_extensions_v7"
@@ -45,6 +52,8 @@ WATCHER_KEY = "GitSavvy.theme_generator"
 _provided_styles: dict[str, tuple[ScopedStyle, ...]] = {}
 _settings_watchers: dict[str, SettingsWatcher] = {}
 _watchers_started = False
+_used: dict[int, dict[str, str]] = {}  # Live view id -> sources seen this session
+_ready: set[str] = set()
 _scheme_executor = ThreadPoolExecutor(
     max_workers=1,
     thread_name_prefix="GitSavvyColorScheme"
@@ -63,6 +72,7 @@ def enqueue_scheme_task(
 def report_scheme_task_error(future: Future[T]) -> None:
     error = future.exception()
     if error:
+        enqueue_on_ui(_ready.clear)  # Retry failed writes on the next settings change.
         traceback.print_exception(type(error), error, error.__traceback__)
 
 
@@ -91,22 +101,38 @@ def provide(syntax_name: str, styles: Sequence[ScopedStyle]) -> None:
     _provided_styles[syntax_name] = declared_styles
     if _watchers_started:
         watch_syntax_settings(syntax_name)
-        schedule_refresh()
+        invalidate_styles()
 
 
 def start_watchers() -> None:
-    """Sync if the renderer or its style declarations changed, then watch settings."""
+    """Prewarm syntax defaults and restored views, and prune previous sessions' output."""
     global _watchers_started
     if _watchers_started:
         return
 
     _watchers_started = True
     watch_settings("Preferences.sublime-settings", COLOR_SCHEME_SETTINGS)
-    watch_settings("GitSavvy.sublime-settings", ("colors",))
+    watch_settings("GitSavvy.sublime-settings", ("colors",), invalidate_styles)
     for syntax_name in _provided_styles:
         watch_syntax_settings(syntax_name)
-    if app_state.get(STYLE_FINGERPRINT_KEY) != style_fingerprint(_provided_styles):
-        schedule_refresh()
+    enqueue_on_ui(initialize_schemes)
+
+
+def initialize_schemes() -> None:
+    if not _watchers_started:
+        return
+    for window in sublime.windows():
+        for view in window.views():
+            if GsSchemeWatcher.is_applicable(view.settings()):
+                watch_view(view)
+                _used.setdefault(view.id(), {}).update(view_schemes(view.settings()))
+
+    sources = prune_unused()
+    if app_state.get(STYLE_FINGERPRINT_KEY) == style_fingerprint(_provided_styles):
+        previous = app_state.get(GENERATED_SCHEMES_KEY, {})
+        directory = output_directory()
+        _ready.update(name for name in sources if name in previous and (directory / name).is_file())
+    render_missing({name: source for name, source in sources.items() if name not in _ready})
 
 
 def stop_watchers() -> None:
@@ -114,7 +140,13 @@ def stop_watchers() -> None:
     for watcher in list(_settings_watchers.values()):
         watcher.stop()
     _settings_watchers.clear()
+    for window in sublime.windows():
+        for view in window.views():
+            if view.id() in _used:
+                view.settings().clear_on_change(WATCHER_KEY)
     _watchers_started = False
+    _used.clear()
+    _ready.clear()
 
 
 def shutdown_executor() -> None:
@@ -137,71 +169,206 @@ def migrate_color_scheme(view: sublime.View) -> None:
             settings.erase(setting_name)
 
 
-def on_pre_save_color_scheme(path: str) -> None:
-    name = normalize_scheme_name(os.path.basename(path))
-    if not name or not _watchers_started:
+class GsSchemeWatcher(ViewEventListener):
+    @classmethod
+    def is_applicable(cls, settings: sublime.Settings) -> bool:
+        syntax = settings.get("syntax", "")
+        return (
+            isinstance(syntax, str) and syntax.startswith("Packages/GitSavvy/")
+            and os.path.splitext(os.path.basename(syntax))[0] in _provided_styles
+        )
+
+    @classmethod
+    def applies_to_primary_view_only(cls) -> bool:
+        return False
+
+    def __init__(self, view: sublime.View) -> None:
+        super().__init__(view)
+        if _watchers_started:
+            watch_view(view)
+            view_settings_changed(view)
+
+    def on_close(self) -> None:
+        forget_view(self.view)
+
+
+def watch_view(view: sublime.View) -> None:
+    settings = view.settings()
+    settings.clear_on_change(WATCHER_KEY)
+    settings.add_on_change(WATCHER_KEY, lambda: view_settings_changed(view))
+
+
+def view_settings_changed(view: sublime.View) -> None:
+    settings = view.settings()
+    if not GsSchemeWatcher.is_applicable(settings):
+        forget_view(view)
         return
-    if any(name in effective_color_schemes(syntax) for syntax in _provided_styles):
-        # Sampling at save time can still see the old colors. Sublime signals
-        # Preferences after reloading the resource, without changing its name.
-        _settings_watchers["Preferences.sublime-settings"].invalidate()
+    sources = view_schemes(settings)
+    history = _used.setdefault(view.id(), {})
+    if any(history.get(name) != source for name, source in sources.items()):
+        history.update(sources)
+        ensure_schemes(sources)
+
+
+def forget_view(view: sublime.View) -> None:
+    view.settings().clear_on_change(WATCHER_KEY)
+    if _used.pop(view.id(), None) is not None:
+        prune_unused()
+
+
+def on_post_save_color_scheme(path: str) -> None:
+    name = normalize_scheme_name(os.path.basename(path))
+    if not _watchers_started or not name or Path(path) == output_directory() / name:
+        return
+    if name in cached_sources():
+        def resample() -> None:
+            if _watchers_started:
+                _ready.discard(name)
+                refresh()
+
+        sublime.set_timeout(resample, 300)
+
+
+def invalidate_styles() -> None:
+    _ready.clear()
+    schedule_refresh()
 
 
 def refresh() -> None:
     if not _watchers_started:
+        return
+    ensure_schemes(cached_sources())
+
+
+def cached_sources() -> dict[str, str]:
+    sources: dict[str, str] = {}
+    for syntax_name in _provided_styles:
+        sources.update(effective_color_schemes(syntax_name))
+    for history in _used.values():
+        sources.update(history)
+    return sources
+
+
+def prune_unused() -> dict[str, str]:
+    keep = {name: source for name, source in cached_sources().items() if has_base_scheme(name)}
+    _ready.intersection_update(keep)
+    enqueue_scheme_task(prune_outputs, set(keep))
+    return keep
+
+
+def ensure_schemes(sources: Mapping[str, str]) -> None:
+    render_missing({
+        name: source for name, source in sources.items()
+        if name not in _ready and has_base_scheme(name)
+    })
+
+
+def render_missing(missing: Mapping[str, str]) -> None:
+    if not missing:
         return
     window = sublime.active_window()
     if not window:
         return
 
     styles = _provided_styles.copy()
-    sources: dict[str, str] = {}
-    for syntax_name in styles:
-        sources.update(effective_color_schemes(syntax_name))
-
     # style_for_scope belongs to a view. Never switch a user's view to
     # sample the other auto mode or a syntax-specific scheme.
     contents = {}
     probe = window.create_output_panel(SCHEME_PROBE_PANEL, unlisted=True)
     try:
-        for filename, source in sources.items():
+        for filename, source in missing.items():
             probe.settings().set("color_scheme", source)
             contents[filename] = render_scheme(probe, source, styles)
     finally:
         window.destroy_output_panel(SCHEME_PROBE_PANEL)
     enqueue_scheme_task(synchronize_color_schemes, contents, style_fingerprint(styles))
+    _ready.update(contents)
 
 
 def style_fingerprint(styles: dict[str, tuple[ScopedStyle, ...]]) -> str:
     # Keep declaration order: it determines the order of the rendered rules.
-    return hashlib.sha256(json.dumps(styles).encode("utf-8")).hexdigest()
+    inputs = (styles, app_settings.get("colors", {}))
+    return hashlib.sha256(json.dumps(inputs).encode("utf-8")).hexdigest()
 
 
 def synchronize_color_schemes(contents: Mapping[str, str], fingerprint: str) -> None:
-    output_dir = os.path.join(sublime.packages_path(), "User", "GitSavvy")
-    existing = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
+    directory = output_directory()
+    directory.mkdir(parents=True, exist_ok=True)
     previous = app_state.get(GENERATED_SCHEMES_KEY, {})
-    digests = {
-        filename: hashlib.sha256(rendered.encode("utf-8")).hexdigest()
-        for filename, rendered in contents.items()
-    }
-    to_write = [
-        filename for filename, digest in digests.items()
-        if filename not in existing or previous.get(filename) != digest
-    ]
-    if to_write:
-        os.makedirs(output_dir, exist_ok=True)
-        for filename in to_write:
-            write_file(os.path.join(output_dir, filename), contents[filename])
-
-    for filename in existing - contents.keys():
-        if filename.endswith(OUTPUT_EXTENSION) and not filename.startswith(GENERATED_SCHEME_PREFIX):
-            os.remove(os.path.join(output_dir, filename))
+    digests = previous.copy() if app_state.get(STYLE_FINGERPRINT_KEY) == fingerprint else {}
+    for filename, rendered in contents.items():
+        path = directory / filename
+        if filename.startswith(GENERATED_SCHEME_PREFIX):
+            continue
+        data = rendered.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        if digests.get(filename) == digest and path.is_file():
+            continue
+        if path.exists():
+            if not path.is_file():
+                continue
+            existing = path.read_bytes()
+            if not existing.startswith(OWN_HEADERS):
+                digests.pop(filename, None)
+                continue
+            if existing != data:
+                write_file(str(path), rendered)
+        else:
+            write_file(str(path), rendered)
+        digests[filename] = digest
 
     if digests != previous:
         app_state.set(GENERATED_SCHEMES_KEY, digests)
     if app_state.get(STYLE_FINGERPRINT_KEY) != fingerprint:
         app_state.set(STYLE_FINGERPRINT_KEY, fingerprint)
+
+
+def prune_outputs(keep: set[str]) -> None:
+    directory = output_directory()
+    kept_paths = {directory / filename for filename in keep}
+    for path in directory.glob("*" + OUTPUT_EXTENSION):
+        if path not in kept_paths and not path.name.startswith(GENERATED_SCHEME_PREFIX):
+            if path.is_file() and path.read_bytes().startswith(OWN_HEADERS):
+                path.unlink()
+    previous = app_state.get(GENERATED_SCHEMES_KEY, {})
+    retained = {name: digest for name, digest in previous.items() if name in keep}
+    if retained != previous:
+        app_state.set(GENERATED_SCHEMES_KEY, retained)
+
+
+def output_directory() -> Path:
+    return Path(sublime.packages_path()) / "User" / "GitSavvy"
+
+
+def has_base_scheme(filename: str) -> bool:
+    # Same-name rules-only extensions (ours or another package's) can
+    # survive uninstall. Look for actual global settings, not just a file.
+    stem = filename[:-len(OUTPUT_EXTENSION)]
+    own = "Packages/User/GitSavvy/" + filename
+    return any(
+        path != own and declares_global_settings(path)
+        for pattern in (filename, stem + ".tmTheme")
+        for path in sublime.find_resources(pattern)
+    )
+
+
+def declares_global_settings(resource: str) -> bool:
+    try:
+        if resource.lower().endswith(".tmtheme"):
+            scheme = plistlib.loads(sublime.load_binary_resource(resource))
+            return any(
+                isinstance(rule, dict) and not rule.get("scope")
+                and isinstance(rule.get("settings"), dict) and rule["settings"]
+                for rule in scheme.get("settings", [])
+            )
+        settings = sublime.decode_value(sublime.load_resource(resource)).get("globals")
+        return isinstance(settings, dict) and bool(settings)
+    except (
+        OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException,
+        ExpatError
+    ) as e:
+        print(f"GitSavvy: could not read color scheme {resource}: {e}")
+        return False
 
 
 def render_scheme(
@@ -321,15 +488,19 @@ def effective_color_schemes(syntax_name: str) -> dict[str, str]:
     preferences = sublime.load_settings("Preferences.sublime-settings")
     syntax_settings = sublime.load_settings(syntax_name + ".sublime-settings")
 
-    def preference(name: str) -> object:
-        return syntax_settings.get(name, preferences.get(name))
+    return view_schemes({
+        key: syntax_settings.get(key, preferences.get(key))
+        for key in COLOR_SCHEME_SETTINGS
+    })
 
-    color_scheme = preference("color_scheme")
+
+def view_schemes(settings: ReadableSettings) -> dict[str, str]:
+    color_scheme = settings.get("color_scheme")
     schemes: tuple[object, ...]
     if color_scheme == "auto":
         schemes = (
-            preference("light_color_scheme"),
-            preference("dark_color_scheme"),
+            settings.get("light_color_scheme"),
+            settings.get("dark_color_scheme"),
         )
     else:
         schemes = (color_scheme,)
@@ -355,13 +526,15 @@ def watch_syntax_settings(syntax_name: str) -> None:
     watch_settings(syntax_name + ".sublime-settings", COLOR_SCHEME_SETTINGS)
 
 
-def watch_settings(settings_name: str, keys: Sequence[str]) -> None:
+def watch_settings(
+    settings_name: str, keys: Sequence[str], on_change: Callable[[], None] | None = None
+) -> None:
     if settings_name in _settings_watchers:
         return
     _settings_watchers[settings_name] = SettingsWatcher(
         sublime.load_settings(settings_name),
         keys,
-        schedule_refresh
+        on_change or schedule_refresh
     )
 
 
@@ -381,15 +554,12 @@ class SettingsWatcher:
         self.settings = settings
         self.keys = keys
         self.on_change = on_change
-        self.values: tuple[object, ...] | None = self.current_values()
+        self.values = self.current_values()
         settings.clear_on_change(WATCHER_KEY)
         settings.add_on_change(WATCHER_KEY, self.check_for_changes)
 
     def stop(self) -> None:
         self.settings.clear_on_change(WATCHER_KEY)
-
-    def invalidate(self) -> None:
-        self.values = None
 
     def check_for_changes(self) -> None:
         values = self.current_values()
