@@ -342,7 +342,8 @@ def recheck_after_reload(name: str, source: str, stamp: str) -> None:
 def confirm_scheme(name: str, source: str, *, settled: str | None = None) -> None:
     keep = ensure_schemes({name: source}, settled=settled)
     if name not in keep:
-        enqueue_scheme_task(prune_outputs, keep, {name})
+        # Another held spelling can still refer to the same output file.
+        enqueue_scheme_task(prune_outputs, set(cached_sources()) - {name}, {name})
 
 
 def output_is_current(directory: Path, name: str, stamp: str) -> bool:
@@ -437,15 +438,18 @@ def synchronize_color_schemes(
 
 def prune_outputs(keep: set[str], candidates: set[str] | None = None) -> None:
     directory = output_directory()
-    kept_paths = {directory / filename for filename in keep}
-    paths = (
-        directory.glob("*" + OUTPUT_EXTENSION) if candidates is None
-        else (directory / name for name in candidates)
-    )
-    for path in paths:
-        if path not in kept_paths and not LEGACY_SCHEME_NAME.fullmatch(path.name):
-            if path.is_file() and path.read_bytes().startswith(OWN_HEADERS):
-                path.unlink()
+    names = candidates if candidates is not None else {
+        path.name for path in directory.glob("*" + OUTPUT_EXTENSION)
+    }
+    # On a case-insensitive macOS volume, PosixPath equality doesn't tell us
+    # whether an unlisted spelling in the keep-set is the same file.
+    aliases = [directory / name for name in keep - names if (directory / name).is_file()]
+    for name in names - keep:
+        path = directory / name
+        if LEGACY_SCHEME_NAME.fullmatch(name) or not path.is_file():
+            continue
+        if not any(path.samefile(alias) for alias in aliases) and path.read_bytes().startswith(OWN_HEADERS):
+            path.unlink()
     previous = app_state.get(GENERATED_SCHEMES_KEY, {})
     retained = {
         name: record for name, record in previous.items()

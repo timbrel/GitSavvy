@@ -564,6 +564,27 @@ class TestThemeGenerator(DeferrableTestCase):
             self.assertFalse((root / filename).exists())
             self.assertTrue(override.exists())
 
+    def test_prune_respects_the_filesystems_case_for_held_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            when(theme_generator).output_directory().thenReturn(root)
+            listed = root / "example.sublime-color-scheme"
+            kept = root / "Example.sublime-color-scheme"
+            listed.write_text(theme_generator.DOCUMENTATION_HEADER + "{}")
+            aliases = kept.exists()
+            if not aliases:
+                kept.write_bytes(listed.read_bytes())
+
+            theme_generator.prune_outputs({kept.name})
+            self.assertTrue(kept.exists())
+            self.assertEqual(listed.exists(), aliases)
+
+            # Exercise file identity on a case-sensitive test volume too.
+            if not aliases:
+                os.link(kept, listed)
+            theme_generator.prune_outputs({kept.name}, {listed.name})
+            self.assertTrue(listed.samefile(kept))
+
     def test_sync_writes_changed_files_and_only_prune_removes_owned_files(self) -> None:
         header = theme_generator.DOCUMENTATION_HEADER
         contents = header + "first contents\n"
