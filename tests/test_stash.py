@@ -12,7 +12,7 @@ from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.tests.parameterized import parameterized
 
 
-class TestStashStaged(TestCase):
+class TestStash(TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -35,6 +35,19 @@ class TestStashStaged(TestCase):
         self.older_stash = self.git("rev-parse", "refs/stash")
         self.write_file("file", "current head\n")
         self.git("commit", "-am", "current")
+
+    def test_preview_includes_stashed_untracked_files(self) -> None:
+        self.git("config", "stash.showIncludeUntracked", "false")
+        self.write_file("project", "tracked edit\n")
+        self.write_file("notes", "release notes\n")
+        self.git("stash", "push", "--include-untracked")
+        when(self.command.app_settings).get("show_diffstat", True).thenReturn(True)
+
+        preview = self.command.show_stash(0)
+
+        self.assertIn("2 files changed", preview)
+        self.assertIn("+tracked edit\n", preview)
+        self.assertIn("+release notes\n", preview)
 
     @parameterized.expand([("",), ("staged changes",)])
     def test_staged_only_does_not_apply_older_stash(self, description):
