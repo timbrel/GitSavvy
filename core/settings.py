@@ -147,13 +147,48 @@ class ProjectFileChanges(sublime_plugin.EventListener):
         sublime.set_timeout(lambda: ProjectSettings.forget_window(window_id))
 
 
-def color_value(namespace: str, key: str) -> str | None:
+def color_setting(
+    scheme_name: str, namespace: str, role: str, prop: str, *, default: str | None = None
+) -> str | None:
+    """Resolve one rule property from settings, then shipped defaults."""
     colors = app_settings.get("colors", {})
-    default_settings = read_default_settings()["colors"]
-    try:
-        return colors[namespace][key]
-    except KeyError:
-        return default_settings[namespace][key]
+    if not isinstance(colors, dict):
+        colors = {}
+    defaults = default_colors()
+    legacy_key = legacy_color_key(role, prop)
+    for layer in (colors.get(scheme_name), colors.get("*"), colors, defaults):
+        if not isinstance(layer, dict):
+            continue
+        configured = layer is not defaults
+        for group in (layer.get(namespace), layer.get("*")):
+            if not isinstance(group, dict):
+                continue
+            if role in group:
+                style = group[role]
+                if style is None:
+                    return None
+                if isinstance(style, str) and prop == "foreground":
+                    return style
+                if isinstance(style, dict) and prop in style:
+                    value = style[prop]
+                    if value is None or isinstance(value, str):
+                        return value
+            if configured and legacy_key in group:
+                value = group[legacy_key]
+                if value is None or isinstance(value, str):
+                    return value
+    return default
+
+
+def legacy_color_key(role: str, prop: str) -> str:
+    # The old multiselect "foreground" meant marker fill, not text color.
+    if role == "multiselect":
+        prop = {"foreground": "background", "background": "foreground"}.get(prop, prop)
+    return role + "_" + prop
+
+
+def default_colors() -> dict[str, Any]:
+    return read_default_settings()["default_colors"]
 
 
 @lru_cache(maxsize=1)

@@ -32,7 +32,7 @@ from ..utils import flash, focus_view, hprint, line_indentation
 from ..view import (
     capture_cur_position, clamp, create_scratch_view, replace_view_content, scroll_to_pt,
     place_view, place_cursor_and_show, visible_views, y_offset, Position)
-from ..theme_generator import ColorRef, ScopedStyle, provide
+from ..theme_generator import ScopedStyle, provide
 
 
 __all__ = (
@@ -78,8 +78,8 @@ provide("diff_view", [
     ScopedStyle(
         "GitSavvy Multiselect Marker",
         multi_selector.MULTISELECT_SCOPES["diff"],
-        background=ColorRef("diff", "multiselect_foreground"),
-        foreground=ColorRef("diff", "multiselect_background")
+        namespace="diff",
+        role="multiselect"
     )
 ])
 

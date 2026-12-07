@@ -5,7 +5,7 @@ from GitSavvy.core.settings import (
     ProjectFileChanges,
     ProjectSettings,
     app_settings,
-    color_value,
+    color_setting,
     read_default_settings,
 )
 from GitSavvy.tests.mockito import mock, unstub, verify, when
@@ -16,8 +16,8 @@ class TestReadDefaultSettings(DeferrableTestCase):
         settings = read_default_settings()
 
         self.assertEqual(
-            settings["colors"]["log_graph"]["commit_dot_background"],
-            "#991"
+            settings["default_colors"]["log_graph"]["commit_dot"]["background"],
+            "scope(string.other.issue.git-savvy)"
         )
 
 
@@ -79,7 +79,7 @@ class TestProjectSettings(DeferrableTestCase):
         self.assertIsNot(ProjectSettings(window), project_settings)
 
 
-class TestColorValue(DeferrableTestCase):
+class TestColorSetting(DeferrableTestCase):
     def setUp(self) -> None:
         app_colors = {
             "log_graph": {
@@ -89,33 +89,100 @@ class TestColorValue(DeferrableTestCase):
         }
         default_settings = {
             "log_graph": {
-                "commit_dot_background": "#991",
-                "commit_dot_foreground": "#9911",
-                "path_background": "#99991109",
+                "commit_dot": {"background": "#991", "foreground": "#9911"},
+                "path": {"background": "#99991109"},
             }
         }
 
         when(app_settings).get("colors", {}).thenReturn(app_colors)
-        when(settings).read_default_settings().thenReturn({"colors": default_settings})
+        when(settings).read_default_settings().thenReturn({"default_colors": default_settings})
 
     def tearDown(self) -> None:
         unstub()
 
+    def test_named_property_wins_over_wildcard(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {"log_graph": {"commit_dot_background": "#abc"}},
+            "One Dark (SL)": {"log_graph": {"commit_dot_background": "#123"}},
+        })
+
+        self.assertEqual(
+            color_setting("One Dark (SL)", "log_graph", "commit_dot", "background"),
+            "#123"
+        )
+        self.assertEqual(
+            color_setting("Other", "log_graph", "commit_dot", "background"),
+            "#abc"
+        )
+
+    def test_shared_role_overrides_and_legacy_multiselect_keys(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {
+                "*": {"multiselect": {"foreground": "#111", "background": "#222"}},
+                "diff": {"multiselect_foreground": "#abc"},
+                "dashboard": {
+                    "multiselect_background": "#ddd",
+                    "multiselect": {"foreground": None},
+                },
+            },
+            "Mariana": {"*": {"multiselect": {"background": "#fff"}}},
+        })
+
+        self.assertEqual(
+            color_setting("Example", "diff", "multiselect", "foreground"),
+            "#111"
+        )
+        self.assertEqual(
+            color_setting("Example", "diff", "multiselect", "background"),
+            "#abc"
+        )
+        self.assertEqual(
+            color_setting("Example", "dashboard", "multiselect", "foreground"),
+            None
+        )
+        self.assertEqual(
+            color_setting("Mariana", "diff", "multiselect", "background"),
+            "#fff"
+        )
+
+    def test_foreground_shorthand_over_a_null_or_inherited_role(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "*": {"log_graph": {"commit_dot": None}},
+            "Example": {"log_graph": {"commit_dot": "#abc", "path": "#def"}},
+        })
+
+        self.assertEqual(color_setting("Example", "log_graph", "commit_dot", "foreground"), "#abc")
+        self.assertIsNone(color_setting("Example", "log_graph", "commit_dot", "background"))
+        self.assertEqual(color_setting("Example", "log_graph", "path", "foreground"), "#def")
+        self.assertEqual(color_setting("Example", "log_graph", "path", "background"), "#99991109")
+
+    def test_malformed_style_values_fall_through_to_valid_properties(self) -> None:
+        when(app_settings).get("colors", {}).thenReturn({
+            "Example": {"log_graph": {
+                "path": {"foreground": ["#fff"], "background": False, "font_style": {}},
+                "path_foreground": 123,
+            }},
+            "*": {"log_graph": {"path": {"foreground": "#abc"}}},
+        })
+        self.assertEqual(color_setting("Example", "log_graph", "path", "foreground"), "#abc")
+        self.assertEqual(color_setting("Example", "log_graph", "path", "background"), "#99991109")
+        self.assertIsNone(color_setting("Example", "log_graph", "path", "font_style"))
+
     def test_prefers_app_value(self) -> None:
         self.assertEqual(
-            color_value("log_graph", "commit_dot_background"),
+            color_setting("Example", "log_graph", "commit_dot", "background"),
             "#eee"
         )
 
     def test_falls_back_to_default_value(self) -> None:
         self.assertEqual(
-            color_value("log_graph", "path_background"),
+            color_setting("Example", "log_graph", "path", "background"),
             "#99991109"
         )
 
     def test_preserves_explicit_falsey_app_value(self) -> None:
         self.assertEqual(
-            color_value("log_graph", "commit_dot_foreground"),
+            color_setting("Example", "log_graph", "commit_dot", "foreground"),
             ""
         )
 
