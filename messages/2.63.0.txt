@@ -1,0 +1,39 @@
+GitSavvy 2.63.0
+===============
+
+
+The main motivation for this line is support for the forthcoming Git v3 --
+essentially long hashes and reftables, that is.
+
+Along that way, a lot happened sideways.
+
+* The theme/scheme generator has been rewritten so new users, or old users
+  who want to switch schemes (dark <-> light, for example), can finally
+  have a nice experience without seeing the ugliness.
+
+* Way better handling of large repos: no freezes but dinosaurs.
+
+* The graph, the graph, the graph...
+
+  I added basic mouse support.  For example, right-click a local branch
+  name or a commit hash for a context menu.  Drag a branch (name) to
+  actually move the branch.  Ctrl+left-click to select commits.
+  Shift+click a branch name to add it to the candidates list visible
+  in the header.
+
+  In the header, "all", the branch names and "[!]" are clickable.
+
+  The menus `b` for branches and `l` for selecting folders and files have
+  been restyled.
+
+* `p` and `n` now stay on the branch you came from.
+
+  Open a commit from a branch in the graph, open a file from there, switch to
+  Inline Diff or Blame: every view keeps walking that branch, each at its own
+  position, and file views follow renames.  Your checkout is not touched.
+
+
+As always, a ton of fixes went in as well.
+
+
+Appreciate your 💖 too: https://paypal.me/herrkaste 🫶
