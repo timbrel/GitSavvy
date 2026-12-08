@@ -69,13 +69,15 @@ class TestHttpRequests(DeferrableTestCase):
         when(interwebs).request_url(...).thenRaise(AssertionError("POST must not redirect"))
         self.assertEqual(interwebs.post("example.com", 443, "/").status, 302)
 
-    def test_get_redirect_preserves_timeout(self):
+    @p.expand([("GET", 301), ("HEAD", 301), ("HEAD", 302)])
+    def test_redirect_preserves_method_and_timeout(self, method: str, status: int) -> None:
         when(interwebs.http.client).HTTPSConnection(...).thenReturn(self.connection)
-        self.response.status = 301
+        self.response.status = status
         when(self.response).getheaders().thenReturn([("Location", "https://other.example.com/")])
         when(interwebs).request_url(...).thenReturn("redirected")
-        self.assertEqual(interwebs.get("example.com", 443, "/", timeout=4), "redirected")
-        verify(interwebs).request_url("GET", "https://other.example.com/", headers={
+        result = interwebs.request(method, "example.com", 443, "/", timeout=4)
+        self.assertEqual(result, "redirected")
+        verify(interwebs).request_url(method, "https://other.example.com/", headers={
             "User-Agent": "GitSavvy Sublime Plug-in"
         }, auth=None, timeout=4)
 

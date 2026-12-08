@@ -66,7 +66,7 @@ def request(
     if is_json and verb != "HEAD":
         response_payload = json.loads(response_payload.decode("utf-8"))
 
-    if redirect and verb == "GET" and status in (301, 302):
+    if redirect and verb in ("GET", "HEAD") and status in (301, 302):
         location = response_headers["location"]
         target = urlparse(location)
         if (target.scheme, target.hostname, target.port or 443) != ("https", host.lower(), port):
