@@ -7,7 +7,6 @@ import io
 import importlib
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 from textwrap import dedent
@@ -17,6 +16,7 @@ from unittest import TestCase
 from GitSavvy.core import cat_file
 from GitSavvy.core.exceptions import GitSavvyError
 from GitSavvy.core.git_command import GitCommand
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, when
 from GitSavvy.tests.parameterized import parameterized as p
 
@@ -200,7 +200,7 @@ class TestPersistentCommitRefs(TestCase):
         self.git = RepoGit(str(clone), self.binary)
         for ref in (blob, "HEAD:tracked.txt"):
             self.assertEqual(blob, self.git.resolve(ref))
-            probe = subprocess.run(
+            probe = fixture_process.run(
                 [self.binary, "-C", str(clone), "--no-lazy-fetch", "cat-file", "-e", blob],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
@@ -363,24 +363,23 @@ class TestPersistentCommitRefs(TestCase):
     def create_repo(self, hash_format="sha1", ref_format="reftable") -> None:
         self.run_git("init", "--initial-branch=main", "--object-format=" + hash_format,
                      "--ref-format=" + ref_format)
-        self.run_git("config", "user.name", "Cat File Test")
-        self.run_git("config", "user.email", "cat-file@example.com")
 
     def commit(self, message):
         self.run_git("commit", "--allow-empty", "-m", message)
         return self.run_git("rev-parse", "HEAD").strip()
 
     def run_git(self, *args):
-        return subprocess.check_output([self.binary, "-C", str(self.repo), *args],
-                                       stderr=subprocess.PIPE).decode()
+        return fixture_process.check_output([
+            self.binary, "-C", str(self.repo), "-c", "user.name=Cat File Test",
+            "-c", "user.email=cat-file@example.com", *args
+        ], stderr=subprocess.PIPE).decode()
 
 
 class TestCatFileTransport(TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="gitsavvy-cat-file-protocol-")
         self.addCleanup(self.temp.cleanup)
-        self.python = shutil.which("python3") or shutil.which("python")
-        self.assertIsNotNone(self.python)
+        self.python = fixture_process.python_executable()
 
     def test_idle_expiry_and_inflight_request_not_expired(self) -> None:
         reader = self.script(
