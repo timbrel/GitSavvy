@@ -195,15 +195,17 @@ def github_api_url(
         query_params=interwebs.urlencode(kwargs))
 
 
-def validate_response(response, method="GET", *, expect_json=True):
+def validate_response(response, method="GET", *, expect_json=True, show_panel=True):
     action = {"GET": 'querying', "POST": 'posting to'}[method]
 
     if response.status in [401, 403]:
-        raise FailedGithubRequest(AUTH_ERROR_TEMPLATE.format(action=action))
+        raise FailedGithubRequest(AUTH_ERROR_TEMPLATE.format(action=action), show_panel=show_panel)
 
     if response.status < 200 or response.status > 299 or (expect_json and not response.is_json):
-        raise FailedGithubRequest(GITHUB_ERROR_TEMPLATE.format(
-            action=action, payload=response.payload))
+        message = GITHUB_ERROR_TEMPLATE.format(
+            action=action, payload=response.payload or f"HTTP {response.status}"
+        )
+        raise FailedGithubRequest(message, show_panel=show_panel)
 
 
 def query_github(api_url_template: str, github_repo: GitHubRepo):
@@ -290,7 +292,7 @@ def commit_exists(commit: str, github_repo: GitHubRepo) -> bool:
     # GitHub returns 422 for an unknown SHA, and 404 for a missing repository.
     if response.status in (404, 422):
         return False
-    validate_response(response, expect_json=False)
+    validate_response(response, expect_json=False, show_panel=False)
     return True
 
 

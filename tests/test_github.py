@@ -42,8 +42,10 @@ class TestCommitChecks(DeferrableTestCase):
         repository = github.GitHubRepo("", "github.com", "owner", "repo", "token")
         when(github.interwebs).request(...).thenReturn(github.interwebs.Response(b"", {}, status, True))
 
-        with self.assertRaises(github.FailedGithubRequest):
+        with self.assertRaises(github.FailedGithubRequest) as raised:
             github.commit_exists("abc123", repository)
+        if status == 500:
+            self.assertIn("HTTP 500", str(raised.exception))
 
     @p.expand([(True,), (False,)])
     def test_open_command_checks_api_but_opens_website(self, exists):
@@ -62,6 +64,21 @@ class TestCommitChecks(DeferrableTestCase):
 
         verify(show_commit, times=int(exists)).open_in_browser(url + "/commit/abc123")
         verify(show_commit, times=int(not exists)).flash(view, "commit abc123 not found on " + url)
+
+    def test_background_annotation_failure_does_not_open_error_panel(self):
+        url = "https://github.com/owner/repo"
+        command = mock()
+        when(command).get_integrated_remote_url().thenReturn(url)
+        when(show_commit).cached_until_focus_switch(command.get_integrated_remote_url).thenReturn(url)
+        repository = github.GitHubRepo(url, "github.com", "owner", "repo", None)
+        when(github).parse_remote(url).thenReturn(repository)
+        response = github.interwebs.Response(b"", {}, 503, False)
+        when(github.interwebs).request(...).thenReturn(response)
+        when(github.FailedGithubRequest).show_error_panel().thenReturn(None)
+
+        show_commit.gs_show_commit_refresh.annotate_with_github_link.__wrapped__(command, "abc123")
+
+        verify(github.FailedGithubRequest, times=0).show_error_panel()
 
     @p.expand([(True,), (False,)])
     def test_annotation_checks_api(self, exists):
