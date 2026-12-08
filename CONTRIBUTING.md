@@ -93,7 +93,14 @@ GitHub Pages from the branch's `/docs` directory, not by this preview command.
 
 ## Package Testing
 
-Check the implementation details of the [tests](docs/testing.md).
+When testing how GitSavvy handles Git output, give the test that output.
+A menu that reads a status snapshot doesn't need a repository in a merge
+conflict. Use a real repository when the assertion depends on what Git
+actually does, such as which files a conflicted rebase leaves on disk.
+Use `tests.fixture_process` for noninteractive fixture commands so Windows
+needn't allocate a console for them.
+
+See [Package Testing](docs/testing.md) for how to run the tests.
 
 # Publishing
 

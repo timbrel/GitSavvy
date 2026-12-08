@@ -7,6 +7,7 @@ import tempfile
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core.git_command import GitCommand
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, when
 from GitSavvy.tests.parameterized import parameterized as p
 
@@ -19,17 +20,13 @@ class TestRebaseRewritten(DeferrableTestCase):
         self.root = Path(temp.name)
         self.repo = self.root / "repo"
         self.repo.mkdir()
-        self.git("-c", "init.defaultBranch=main", "init", "--template=")
-        self.git("config", "user.name", "GitSavvy test")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "commit.gpgSign", "false")
-        self.git("config", "core.autocrlf", "false")
         self.command = GitCommand()
         when(self.command).get_repo_path().thenAnswer(lambda: str(self.repo))
         when(self.command).git(...).thenRaise(AssertionError("Metadata reader must not launch Git"))
 
     @p.expand([(backend, linked) for backend in ("merge", "apply") for linked in (False, True)])
     def test_completed_commit_during_a_real_conflicted_rebase(self, backend: str, linked: bool) -> None:
+        self.git("init", "--initial-branch=main", "--template=")
         (self.repo / "conflict.txt").write_text("original\n", encoding="utf-8")
         self.git("add", ".")
         self.git("commit", "-m", "Shared base")
@@ -66,7 +63,7 @@ class TestRebaseRewritten(DeferrableTestCase):
             "modern": "rebase-merge", "legacy-merge": "rebase-merge",
             "apply": "rebase-apply", "replay": "rebase-replay"
         }[layout]
-        directory.mkdir()
+        directory.mkdir(parents=True)
         if layout in ("modern", "apply"):
             name = "rewritten-list" if layout == "modern" else "rewritten"
             (directory / name).write_text(old + " " + new + "\n", encoding="utf-8")
@@ -82,14 +79,16 @@ class TestRebaseRewritten(DeferrableTestCase):
     def test_missing_or_empty_modern_metadata_has_no_completed_commits(self) -> None:
         self.assertEqual({}, self.command.rebase_rewritten())
         directory = self.repo / ".git" / "rebase-merge"
-        directory.mkdir()
+        directory.mkdir(parents=True)
         self.assertEqual({}, self.command.rebase_rewritten())
         (directory / "rewritten-list").write_text("\n\n", encoding="utf-8")
         self.assertEqual({}, self.command.rebase_rewritten())
 
     def git(self, *args: str, expected_code: int = 0) -> str:
-        result = subprocess.run(
-            ["git", *args], cwd=str(self.repo), stdout=subprocess.PIPE,
+        result = fixture_process.run(
+            ["git", "-c", "user.name=GitSavvy test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false", *args],
+            cwd=str(self.repo), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, encoding="utf-8", timeout=20
         )
         self.assertEqual(expected_code, result.returncode, result.stderr)

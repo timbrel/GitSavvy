@@ -8,11 +8,26 @@ import sublime
 from GitSavvy.core.interfaces import util as interface_util
 from GitSavvy.core.interfaces import stash
 from GitSavvy.core.interfaces.stash import gs_stash_save
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, verify, when
 from GitSavvy.tests.parameterized import parameterized
 
 
-class TestStash(TestCase):
+class TestStashPreview(TestCase):
+    @parameterized.expand([((2, 31, 0), None), ((2, 32, 0), "--include-untracked")])
+    def test_shows_untracked_files_when_supported(self, version, untracked) -> None:
+        self.addCleanup(unstub)
+        command = StashCommand(sublime.active_window())
+        command.git_version = version
+        when(command.app_settings).get("show_diffstat", True).thenReturn(True)
+        when(command).git(
+            "stash", "show", untracked, "--no-color", "--stat", "-p", "stash@{2}"
+        ).thenReturn("the stash patch")
+
+        self.assertEqual(command.show_stash(2), "the stash patch")
+
+
+class TestStashStaged(TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -23,9 +38,6 @@ class TestStash(TestCase):
         self.command.include_untracked = False
         when(interface_util).refresh_gitsavvy(...).thenReturn(None)
         self.git("init")
-        self.git("config", "user.name", "Stash Test")
-        self.git("config", "user.email", "stash@example.invalid")
-        self.git("config", "core.autocrlf", "false")
         self.write_file("file", "base\n")
         self.write_file("project", "base\n")
         self.git("add", ".")
@@ -35,19 +47,6 @@ class TestStash(TestCase):
         self.older_stash = self.git("rev-parse", "refs/stash")
         self.write_file("file", "current head\n")
         self.git("commit", "-am", "current")
-
-    def test_preview_includes_stashed_untracked_files(self) -> None:
-        self.git("config", "stash.showIncludeUntracked", "false")
-        self.write_file("project", "tracked edit\n")
-        self.write_file("notes", "release notes\n")
-        self.git("stash", "push", "--include-untracked")
-        when(self.command.app_settings).get("show_diffstat", True).thenReturn(True)
-
-        preview = self.command.show_stash(0)
-
-        self.assertIn("2 files changed", preview)
-        self.assertIn("+tracked edit\n", preview)
-        self.assertIn("+release notes\n", preview)
 
     @parameterized.expand([("",), ("staged changes",)])
     def test_staged_only_does_not_apply_older_stash(self, description):
@@ -134,8 +133,9 @@ class StashCommand(gs_stash_save):
     def git(self, *args, **kwargs):
         env = dict(os.environ, GIT_AUTHOR_DATE="2026-10-27T11:25:34+0100",
                    GIT_COMMITTER_DATE="2026-10-27T11:25:34+0100")
-        return subprocess.run(
-            ["git"] + [arg for arg in args if arg is not None],
+        return fixture_process.run(
+            ["git", "-c", "user.name=Stash Test", "-c", "user.email=stash@example.invalid",
+             "-c", "core.autocrlf=false", *(arg for arg in args if arg is not None)],
             cwd=self.directory, env=env, input=kwargs.get("stdin"),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True
         ).stdout
