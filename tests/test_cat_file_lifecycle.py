@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import ast
+import faulthandler
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +24,15 @@ from GitSavvy.tests.parameterized import parameterized as p
 
 class TestCatFileDescendants(TestCase):
     def setUp(self) -> None:
+        if os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true":
+            # UnitTesting kills the run after five minutes without output.
+            # Write outside its captured console so a stuck cleanup is visible.
+            trace = open(Path(os.environ["RUNNER_TEMP"]) / "cat-file-lifecycle.log", "a")
+            self.addCleanup(trace.close)
+            print(self.id(), file=trace, flush=True)
+            faulthandler.dump_traceback_later(60, file=trace)
+            self.addCleanup(faulthandler.cancel_dump_traceback_later)
+
         cat_file.shutdown()
         cat_file.start()
         self.temp = tempfile.TemporaryDirectory(prefix="gitsavvy-cat-file-descendant-")
