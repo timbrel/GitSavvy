@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 from types import SimpleNamespace
 
@@ -12,6 +11,8 @@ from GitSavvy.core import cat_file
 from GitSavvy.core.git_command import GitCommand
 from GitSavvy.core.git_mixins import status
 from GitSavvy.core.interfaces.status_main_actions import gs_status_action_menu
+from GitSavvy.core.ui__quick_panel import SEPARATOR
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, when
 from GitSavvy.tests.parameterized import parameterized as p
 
@@ -38,7 +39,8 @@ class TestStoppedOperations(DeferrableTestCase):
     @p.expand(CASES)
     def test_status_snapshot_knows_the_stopped_operation(self, ref_format: str, operation: str) -> None:
         commit = self.stop_in(operation, ref_format)
-        git = self.command(GitCommand())
+        git = GitCommand()
+        when(git).get_repo_path().thenReturn(self.repo)
         git.get_working_dir_status()
 
         state = git.current_state()
@@ -56,30 +58,10 @@ class TestStoppedOperations(DeferrableTestCase):
         head = git.current_state()["head"]
         self.assertFalse(head.in_merge() or head.in_cherry_pick() or head.in_revert())
 
-    @p.expand(CASES)
-    def test_action_menu_follows_the_dashboard_snapshot(self, ref_format: str, operation: str) -> None:
-        self.stop_in(operation, ref_format)
-        git = self.command(GitCommand())
-        git.get_working_dir_status()
-
-        view = sublime.active_window().new_file()
-        view.set_scratch(True)
-        self.addCleanup(view.close)
-        menu = self.command(gs_status_action_menu(view))
-        menu.interface = SimpleNamespace(state=git.current_state())
-        name = operation.capitalize()
-        expected = ["--continue", "--abort"] if operation == "merge" else ["--continue", "--abort", "--skip"]
-        self.assertEqual(
-            [name + " " + action for action in expected],
-            [label for label, _ in menu.standard_status_actions()[:len(expected)]]
-        )
-
     def stop_in(self, operation: str, ref_format: str) -> str:
         """Leave `operation` stopped on a conflict; return the commit it applies."""
         if ref_format == "reftable":
-            version = self.git("version").split()[2].split(".")
-            if tuple(map(int, version[:2])) < (2, 45):
-                self.skipTest("Reftable repositories require Git 2.45+")
+            fixture_process.require_reftable()
         self.git("init", "--initial-branch=main", "--ref-format=" + ref_format, self.repo)
         self.commit("base\n", "Base")
         if operation in ("merge", "cherry-pick"):
@@ -100,14 +82,33 @@ class TestStoppedOperations(DeferrableTestCase):
         self.git("commit", "-m", message)
         return self.git("rev-parse", "HEAD").strip()
 
-    def command(self, command):
-        when(command).get_repo_path().thenReturn(self.repo)
-        return command
-
     def git(self, *args: str, check: bool = True) -> str:
-        result = subprocess.run(
+        result = fixture_process.run(
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
             cwd=self.repo if os.path.isdir(self.repo) else None,
             capture_output=True, check=check
         )
         return result.stdout.decode("utf-8")
+
+
+class TestStoppedOperationMenu(DeferrableTestCase):
+    @p.expand([
+        ("merge", ["Merge --continue", "Merge --abort"]),
+        ("cherry-pick", ["Cherry-pick --continue", "Cherry-pick --abort", "Cherry-pick --skip"]),
+        ("revert", ["Revert --continue", "Revert --abort", "Revert --skip"]),
+    ])
+    def test_actions_follow_the_dashboard_snapshot(
+        self, operation: status.Operation, expected: list[str]
+    ) -> None:
+        view = sublime.active_window().new_file()
+        view.set_scratch(True)
+        self.addCleanup(view.close)
+        menu = gs_status_action_menu(view)
+        head = status.HeadState(
+            detached=False, branch="main", commit_hash=None, remote=None,
+            clean=False, ahead=None, behind=None, gone=False, operation=operation
+        )
+        menu.interface = SimpleNamespace(state={"head": head})
+        actions = menu.standard_status_actions()
+
+        self.assertEqual([label for label, _ in actions[:actions.index(SEPARATOR)]], expected)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import ast
+import faulthandler
 import os
 from pathlib import Path
 import shutil
@@ -16,12 +17,22 @@ import time
 from unittest import TestCase
 
 from GitSavvy.core import cat_file
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, when
 from GitSavvy.tests.parameterized import parameterized as p
 
 
 class TestCatFileDescendants(TestCase):
     def setUp(self) -> None:
+        if os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true":
+            # UnitTesting kills the run after five minutes without output.
+            # Write outside its captured console so a stuck cleanup is visible.
+            trace = open(Path(os.environ["RUNNER_TEMP"]) / "cat-file-lifecycle.log", "a")
+            self.addCleanup(trace.close)
+            print(self.id(), file=trace, flush=True)
+            faulthandler.dump_traceback_later(60, file=trace)
+            self.addCleanup(faulthandler.cancel_dump_traceback_later)
+
         cat_file.shutdown()
         cat_file.start()
         self.temp = tempfile.TemporaryDirectory(prefix="gitsavvy-cat-file-descendant-")
@@ -29,15 +40,14 @@ class TestCatFileDescendants(TestCase):
         self.addCleanup(cat_file.start)
         self.addCleanup(cat_file.shutdown)
         self.addCleanup(unstub)
-        self.python = shutil.which("python3") or shutil.which("python")
-        self.assertIsNotNone(self.python)
-        self.python = subprocess.check_output([
-            self.python, "-c", "import sys; print(getattr(sys, '_base_executable', sys.executable))"
-        ]).decode().strip()
+        self.python = fixture_process.python_executable()
 
     @p.expand([(stdout, action) for stdout in (True, False) for action in ("timeout", "shutdown")])
     def test_parent_exit_with_inherited_pipes(self, stdout: bool, action: str) -> None:
-        unrelated = subprocess.Popen([self.python, "-c", "import time; time.sleep(60)"])
+        unrelated = subprocess.Popen(
+            [self.python, "-c", "import time; time.sleep(60)"],
+            creationflags=fixture_process.NO_WINDOW
+        )
         self.addCleanup(self.reap, unrelated)
         reader, futures, descendant = self.exited_parent(stdout)
         started = time.monotonic()
@@ -62,8 +72,10 @@ class TestCatFileDescendants(TestCase):
     @p.expand([(True,), (False,)])
     def test_next_request_replaces_exited_parent_with_surviving_descendant(self, stdout: bool) -> None:
         binary = shutil.which("git")
-        subprocess.check_output([binary, "init", "--ref-format=reftable", self.temp.name], stderr=subprocess.PIPE)
-        subprocess.check_output([
+        fixture_process.check_output(
+            [binary, "init", "--ref-format=reftable", self.temp.name], stderr=subprocess.PIPE
+        )
+        fixture_process.check_output([
             binary, "-C", self.temp.name, "-c", "user.name=Test", "-c", "user.email=test@example.com",
             "commit", "--allow-empty", "-m", "first"
         ], stderr=subprocess.PIPE)

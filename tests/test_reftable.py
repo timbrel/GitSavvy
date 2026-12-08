@@ -6,6 +6,7 @@ import tempfile
 from unittest import TestCase
 
 from GitSavvy.core import reftable
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.parameterized import parameterized as p
 
 
@@ -13,9 +14,6 @@ class TestReadHead(TestCase):
     """Compare the reader with Git on stacks that Git wrote itself."""
 
     def setUp(self) -> None:
-        version = self.git("version").split()[2].split(".")
-        if tuple(map(int, version[:2])) < (2, 45):
-            self.skipTest("Reftable repositories require Git 2.45+")
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = directory.name
@@ -82,6 +80,7 @@ class TestReadHead(TestCase):
         self.assertEqual("", reftable.read_head(self.stack))
 
     def init(self, object_format: str = "sha1") -> None:
+        fixture_process.require_reftable()
         self.git("init", "--initial-branch=main", "--ref-format=reftable",
                  "--object-format=" + object_format, self.repo)
         self.git("-C", self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
@@ -100,7 +99,7 @@ class TestReadHead(TestCase):
     def git(self, *args: str) -> str:
         # Keep every transaction in its own table so stacks have history.
         env = {**os.environ, "GIT_TEST_REFTABLE_AUTOCOMPACTION": "false"}
-        return subprocess.check_output(
+        return fixture_process.check_output(
             ["git", *args], stderr=subprocess.PIPE, env=env
         ).decode("utf-8")
 
@@ -110,7 +109,7 @@ def git_head(checkout: str) -> str:
         (("symbolic-ref", "-q", "HEAD"), "ref: "),
         (("rev-parse", "--verify", "-q", "HEAD"), ""),
     ):
-        result = subprocess.run(["git", "-C", checkout, *args], capture_output=True)
+        result = fixture_process.run(["git", "-C", checkout, *args], capture_output=True)
         if result.returncode == 0:
             return prefix + result.stdout.decode("utf-8").strip()
     return ""

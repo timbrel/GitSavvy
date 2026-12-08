@@ -6,10 +6,10 @@ import gc
 from ctypes import wintypes as w
 import os
 from pathlib import Path
-import shutil
 import tempfile
 from unittest import TestCase, skipUnless
 
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, when
 from GitSavvy.tests.parameterized import parameterized as p
 
@@ -22,10 +22,7 @@ class TestCatFileWindowsOwnership(TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="gitsavvy-cat-file-job-")
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(unstub)
-        self.python = shutil.which("python3") or shutil.which("python")
-        self.python = windows.subprocess.check_output([
-            self.python, "-c", "import sys; print(getattr(sys, '_base_executable', sys.executable))"
-        ]).decode().strip()
+        self.python = fixture_process.python_executable()
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self.kernel.GetCurrentProcess.restype = w.HANDLE
         self.kernel.GetProcessHandleCount.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]

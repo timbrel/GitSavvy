@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 
 from unittesting import DeferrableTestCase
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import unstub, when, verify
 from GitSavvy.tests.parameterized import parameterized as p
 
@@ -342,7 +342,7 @@ class TestRevisionWalk(DeferrableTestCase):
 
         def git(*args, **kwargs):
             calls.append(args)
-            return subprocess.check_output(
+            return fixture_process.check_output(
                 ["git", "-C", str(repo), *filter(None, args)]
             ).decode().rstrip("\n")
 

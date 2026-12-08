@@ -7,6 +7,7 @@ import tempfile
 from unittesting import DeferrableTestCase
 
 from GitSavvy.core.git_mixins.worktrees import WorktreesMixin
+from GitSavvy.tests import fixture_process
 from GitSavvy.tests.mockito import mock, unstub, verify, when
 from GitSavvy.tests.test_reftable import corrupt_table_version
 
@@ -99,7 +100,7 @@ class TestWorktreeLocations(DeferrableTestCase):
 
     def git(self, *args: str) -> str:
         # Pin the format for clones and reinitialization with a separate gitdir.
-        return subprocess.check_output(
+        return fixture_process.check_output(
             ["git", "-c", "init.defaultRefFormat=" + self.ref_format, *args],
             stderr=subprocess.PIPE
         ).decode("utf-8")
@@ -109,9 +110,7 @@ class TestReftableWorktreeLocations(TestWorktreeLocations):
     ref_format = "reftable"
 
     def setUp(self) -> None:
-        version = subprocess.check_output(["git", "version"]).decode().split()[2].split(".")
-        if tuple(map(int, version[:2])) < (2, 45):
-            self.skipTest("Reftable repositories require Git 2.45+")
+        fixture_process.require_reftable()
         super().setUp()
         self.assertTrue(os.path.isdir(os.path.join(self.common_dir, "reftable")))
 
