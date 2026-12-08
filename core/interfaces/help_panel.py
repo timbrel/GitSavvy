@@ -254,7 +254,11 @@ class gs_log_graph_help_panel(GsAbstractOpenHelpPanel):
     [enter]        open main menu with additional commands
     [r]            open rebase menu
     [s]            toggle to overview mode
+
     [a]            toggle --all / in overview mode: toggle tags
+    [b]            open branches menu
+    [l]            open files/folder menu
+    [P]/[N]        Show previous tips of the current branch
 
     [o]            open commit in a new view; on `#issues`, open a browser
     [m]/[M]        toggle commit panel on the bottom, [M] to also focus the panel
@@ -264,8 +268,6 @@ class gs_log_graph_help_panel(GsAbstractOpenHelpPanel):
     [{cr}+z]       undo a branch/tag deletion from this graph
 
     [f]            edit filters verbatim
-    [l]            list paths to add or remove
-    [P]/[N]        Show previous tips of the current branch
     [F]            toggle filters
 
     ### Rebasing ###
